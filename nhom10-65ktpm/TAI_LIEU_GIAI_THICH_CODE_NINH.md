@@ -1,7 +1,8 @@
 # Tài Liệu Giải Thích Code – Phần Việc Của Nguyễn Hải Ninh (M2)
 
 > **Dự án:** SingLearn – Ứng dụng học tiếng Anh qua bài hát (Nhóm 10 · 65KTPM)  
-> **Phạm vi trực tiếp quản lý:** **3 module – 14 file mã nguồn chính** (`vocabulary/`, `sync/`, `admin/`), kèm kho từ điển offline và bộ kiểm thử tương ứng.
+> **Phạm vi trực tiếp quản lý:** **3 module – 14 file mã nguồn chính** (`vocabulary/`, `sync/`, `admin/`), kèm kho từ điển offline và bộ kiểm thử tương ứng.  
+> **Sơ đồ luồng chi tiết module Từ vựng & Flashcard SM-2:** [SO_DO_LUONG_VOCABULARY_NINH.md](SO_DO_LUONG_VOCABULARY_NINH.md)
 
 ---
 
