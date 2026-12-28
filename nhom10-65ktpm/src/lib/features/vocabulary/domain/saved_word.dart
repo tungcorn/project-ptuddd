@@ -1,16 +1,28 @@
+// =============================================================================
+// MÔ HÌNH DỮ LIỆU THẺ FLASHCARD (Tầng Domain)
+// - `WordContext`: 1 câu hát chứa từ + mốc `startMs..endMs` để nghe lại đoạn nhạc.
+// - `SavedWord`:   1 thẻ flashcard hoàn chỉnh (nghĩa, các câu hát, lịch SM-2, xóa mềm).
+// - `SavedWord.mergeJson`: quy tắc gộp xung đột khi đồng bộ cùng 1 thẻ trên nhiều máy.
+// - Ai dùng file này: `VocabularyRepository` (lưu/đọc Hive), 3 màn UI (hiển thị),
+//   và `SyncService` (đăng ký `SavedWord.mergeJson` trong `providers.dart`).
+// =============================================================================
+import 'dart:math' as math;
+
 import 'sm2.dart';
 
-// ============================================================================
-// MÔ HÌNH DỮ LIỆU FLASHCARD (SavedWord) VÀ NGỮ CẢNH CÂU HÁT (WordContext)
-// ============================================================================
-// - WordContext: lưu câu hát mà người học đã gặp và bấm lưu từ đó, kèm mốc
-//   thời gian (startMs..endMs) để phát lại đúng đoạn nhạc khi ôn.
-// - SavedWord: đại diện cho 1 flashcard hoàn chỉnh = thông tin từ điển + danh
-//   sách câu hát đã gặp + lịch ôn SM-2 + cờ xóa mềm phục vụ đồng bộ.
-// - SavedWord.mergeJson: thuật toán gộp xung đột (conflict resolution) khi cùng
-//   một thẻ bị sửa trên 2 thiết bị rồi đồng bộ về cùng một nơi.
+/// Hàm phụ đọc số nguyên từ Map JSON; nếu thiếu trường thì trả về 0 để không lỗi null.
+/// Dùng `as num?` thay vì `as int?` vì JSON từ Firestore/JS có thể trả số dạng `double` hoặc `int`.
+int _readInt(Map<String, dynamic> json, String key) {
+  final value = json[key] as num?;
+  return value?.toInt() ?? 0;
+}
 
-/// Lưu ngữ cảnh một câu hát nơi người học đã chạm để lưu từ.
+/// Hàm phụ đọc chuỗi từ Map JSON; nếu thiếu trường thì trả về '' để không lỗi null.
+String _readText(Map<String, dynamic> json, String key) {
+  return json[key] as String? ?? '';
+}
+
+/// Lưu ngữ cảnh 1 câu hát nơi người học đã bấm lưu từ.
 class WordContext {
   const WordContext({
     required this.songId,
@@ -22,46 +34,47 @@ class WordContext {
     required this.endMs,
   });
 
-  final String songId; // Mã bài hát chứa câu này
-  final String songTitle; // Tên bài hát (lưu sẵn để hiển thị nhanh không cần truy vấn lại)
-  final int lineIndex; // Số thứ tự dòng lời trong bài
-  final String line; // Câu lời tiếng Anh
-  final String lineVi; // Bản dịch tiếng Việt của câu lời
+  final String songId;
+  final String songTitle; // Lưu sẵn tên bài để hiện nhanh, không phải truy vấn lại
+  final int lineIndex; // Câu thứ mấy trong bài
+  final String line; // Câu tiếng Anh
+  final String lineVi; // Bản dịch tiếng Việt
+  final int startMs; // Mốc bắt đầu câu hát (mili giây) -> dùng phát lại đoạn nhạc
+  final int endMs; // Mốc kết thúc câu hát (mili giây)
 
-  /// Mốc bắt đầu và kết thúc của câu hát (mili giây), dùng cho nút "Nghe đoạn nhạc".
-  final int startMs;
-  final int endMs;
-
-  /// Khóa định danh duy nhất của ngữ cảnh: cùng bài hát + cùng dòng lời thì coi là trùng.
-  /// Dùng để tránh lưu lặp cùng một câu hát hai lần vào một flashcard.
+  /// Ý nghĩa: khóa định danh duy nhất của câu hát (`songId#lineIndex`).
+  /// Tác dụng: dùng trong `VocabularyRepository.save()` và `_joinContexts()` để tránh lưu lặp cùng 1 câu.
   String get key => '$songId#$lineIndex';
 
-  /// Đọc [WordContext] từ JSON (khi lấy từ Hive hoặc Firestore).
-  factory WordContext.fromJson(Map<String, dynamic> j) => WordContext(
-        songId: j['songId'] as String,
-        songTitle: j['songTitle'] as String? ?? '',
-        lineIndex: (j['lineIndex'] as num).toInt(),
-        line: j['line'] as String? ?? '',
-        lineVi: j['lineVi'] as String? ?? '',
-        startMs: (j['startMs'] as num?)?.toInt() ?? 0,
-        endMs: (j['endMs'] as num?)?.toInt() ?? 0,
-      );
+  /// Chuyển Map JSON (từ Hive/Firestore) thành đối tượng `WordContext`.
+  factory WordContext.fromJson(Map<String, dynamic> json) {
+    return WordContext(
+      songId: json['songId'] as String,
+      songTitle: _readText(json, 'songTitle'),
+      lineIndex: (json['lineIndex'] as num).toInt(),
+      line: _readText(json, 'line'),
+      lineVi: _readText(json, 'lineVi'),
+      startMs: _readInt(json, 'startMs'),
+      endMs: _readInt(json, 'endMs'),
+    );
+  }
 
-  /// Chuyển [WordContext] sang Map JSON để lưu vào Hive hoặc đẩy lên Firestore.
-  Map<String, dynamic> toJson() => {
-        'songId': songId,
-        'songTitle': songTitle,
-        'lineIndex': lineIndex,
-        'line': line,
-        'lineVi': lineVi,
-        'startMs': startMs,
-        'endMs': endMs,
-      };
+  /// Chuyển `WordContext` sang Map JSON để lưu vào Hive hoặc gửi lên Firestore.
+  Map<String, dynamic> toJson() {
+    return {
+      'songId': songId,
+      'songTitle': songTitle,
+      'lineIndex': lineIndex,
+      'line': line,
+      'lineVi': lineVi,
+      'startMs': startMs,
+      'endMs': endMs,
+    };
+  }
 }
 
-/// Đại diện cho một thẻ flashcard của người học.
-/// Thiết kế bất biến (immutable): muốn thay đổi bất kỳ trường nào thì tạo bản
-/// sao mới bằng [copyWith], giúp tránh lỗi thay đổi dữ liệu ngoài ý muốn.
+/// Mô hình 1 thẻ flashcard (`users/{uid}/words/{id}`).
+/// Các trường đều là `final` (bất biến): muốn cập nhật trường nào thì tạo bản sao bằng [copyWith].
 class SavedWord {
   const SavedWord({
     required this.id,
@@ -80,207 +93,190 @@ class SavedWord {
     this.isDeleted = false,
   });
 
-  /// Từ gốc đã chuẩn hóa (lemma). Lấy từ gốc làm id giúp đảm bảo mỗi từ
-  /// chỉ tồn tại đúng 1 flashcard duy nhất (không tạo thẻ trùng khi lưu lại).
-  final String id;
-
-  final String word; // Từ hiển thị trên mặt trước flashcard
+  final String id; // Chính là từ gốc (lemma) chuẩn hóa -> mỗi từ chỉ có 1 thẻ duy nhất
+  final String word; // Từ hiển thị trên thẻ
   final String ipa; // Phiên âm
   final String pos; // Từ loại
-  final String meaning; // Nghĩa tiếng Việt trên mặt sau flashcard
-  final String example; // Câu ví dụ tiếng Anh
+  final String meaning; // Nghĩa tiếng Việt
+  final String example; // Câu ví dụ
   final String exampleVi; // Bản dịch câu ví dụ
+  final List<WordContext> contexts; // Danh sách các câu hát đã gặp từ này
 
-  /// Danh sách các câu hát mà người học từng lưu từ này (1 từ có thể xuất hiện ở nhiều bài).
-  final List<WordContext> contexts;
+  final Sm2State sm2; // Lịch ôn SM-2 hiện tại
+  final int reviewCount; // Tổng số lần đã ôn (cũng dùng để ưu tiên khi gộp 2 máy)
+  final int lapses; // Số lần bấm "Quên"
 
-  /// Trạng thái lịch ôn SM-2 hiện tại của thẻ.
-  final Sm2State sm2;
+  final int createdAt; // Thời điểm tạo thẻ (mili giây)
+  final int updatedAt; // Thời điểm sửa gần nhất (mili giây)
 
-  final int reviewCount; // Tổng số lần đã ôn thẻ này (dùng cả khi gộp đồng bộ)
-  final int lapses; // Số lần người học bấm "Quên"
-
-  /// Mốc tạo và mốc cập nhật gần nhất theo đồng hồ máy (mili giây từ epoch).
-  final int createdAt;
-  final int updatedAt;
-
-  /// Cờ xóa mềm (soft delete / tombstone): khi người học xóa thẻ, ta không xóa
-  /// hẳn bản ghi mà đặt `isDeleted = true` để thay đổi xóa này được đồng bộ sang
-  /// các máy khác (nếu xóa cứng thì khi pull máy kia lại đẩy thẻ cũ về).
+  /// Cờ xóa mềm (tombstone): không xóa hẳn khỏi Hive mà đặt `isDeleted = true`
+  /// để trạng thái xóa được đồng bộ sang các máy khác (tránh bị máy kia kéo ngược lại).
   final bool isDeleted;
 
-  /// Tập hợp mã các bài hát có chứa từ này (dùng cho bộ lọc theo bài hát ở VocabularyScreen).
-  Set<String> get songIds => {for (final c in contexts) c.songId};
+  /// Tác dụng: gom thành Set mã các bài hát chứa từ này, dùng cho bộ lọc theo bài ở `VocabularyScreen`.
+  Set<String> get songIds => contexts.map((c) => c.songId).toSet();
 
-  // ------------------------------------------------- Chuyển đổi qua lại với JSON
+  // ------------------------------------------------------------ Đọc / ghi JSON
 
-  /// Tạo đối tượng [SavedWord] từ Map JSON (đọc từ Hive hoặc Firestore).
-  factory SavedWord.fromJson(Map<String, dynamic> j) => SavedWord(
-        id: j['id'] as String,
-        word: j['word'] as String,
-        ipa: j['ipa'] as String? ?? '',
-        pos: j['pos'] as String? ?? '',
-        meaning: j['meaning'] as String? ?? '',
-        example: j['example'] as String? ?? '',
-        exampleVi: j['exampleVi'] as String? ?? '',
-        // Chuyển từng phần tử trong mảng JSON `contexts` về WordContext.
-        contexts: [
-          for (final c in j['contexts'] as List? ?? const [])
-            WordContext.fromJson(Map<String, dynamic>.from(c as Map)),
-        ],
-        // Dựng lại đối tượng Sm2State từ các trường phẳng (ef, interval, repetitions, dueAt).
-        sm2: Sm2State(
-          easeFactor: (j['ef'] as num?)?.toDouble() ?? 2.5,
-          intervalDays: (j['interval'] as num?)?.toInt() ?? 0,
-          repetitions: (j['repetitions'] as num?)?.toInt() ?? 0,
-          dueAt: DateTime.fromMillisecondsSinceEpoch(
-            (j['dueAt'] as num?)?.toInt() ?? 0,
-          ),
-        ),
-        reviewCount: (j['reviewCount'] as num?)?.toInt() ?? 0,
-        lapses: (j['lapses'] as num?)?.toInt() ?? 0,
-        createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
-        updatedAt: (j['updatedAt'] as num?)?.toInt() ?? 0,
-        isDeleted: j['isDeleted'] as bool? ?? false,
-      );
-
-  /// Chuyển [SavedWord] sang Map JSON phẳng để lưu xuống Hive và đồng bộ Firestore.
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'word': word,
-        'ipa': ipa,
-        'pos': pos,
-        'meaning': meaning,
-        'example': example,
-        'exampleVi': exampleVi,
-        'contexts': [for (final c in contexts) c.toJson()],
-        // Trải phẳng các trường của Sm2State ra cùng cấp JSON cho gọn schema.
-        'ef': sm2.easeFactor,
-        'interval': sm2.intervalDays,
-        'repetitions': sm2.repetitions,
-        'dueAt': sm2.dueAt.millisecondsSinceEpoch,
-        'reviewCount': reviewCount,
-        'lapses': lapses,
-        'createdAt': createdAt,
-        'updatedAt': updatedAt,
-        'isDeleted': isDeleted,
-      };
-
-  // --------------------------------------------- Gộp xung đột khi đồng bộ
-
-  /// Gộp 2 phiên bản của cùng một flashcard ([current] và [incoming]) khi đồng bộ
-  /// giữa nhiều thiết bị (được đăng ký vào `SyncService._mergers['words']`).
-  ///
-  /// Tính chất toán học quan trọng (để dễ giải thích khi vấn đáp):
-  /// - Giao hoán (commutative): `merge(a, b)` và `merge(b, a)` chọn cùng lịch ôn.
-  /// - Lũy đẳng (idempotent): gộp lại nhiều lần không làm thay đổi thêm kết quả.
-  /// Nhờ vậy dù các máy đồng bộ theo thứ tự nào thì cuối cùng đều hội tụ về cùng 1 thẻ.
-  static Map<String, dynamic> mergeJson(
-    Map<String, dynamic> current,
-    Map<String, dynamic> incoming,
-  ) {
-    // Parse cả 2 bản JSON sang SavedWord để so sánh an toàn theo kiểu dữ liệu.
-    final a = SavedWord.fromJson(current);
-    final b = SavedWord.fromJson(incoming);
-
-    // Trường hợp 1: một bản đã xóa mềm, bản kia vẫn còn sống.
-    // Không thể trộn lịch của thẻ sống với thẻ đã xóa -> bản sửa sau thắng trọn vẹn.
-    if (a.isDeleted != b.isDeleted) {
-      final later = _compareUpdated(a, b) >= 0 ? a : b;
-      return later.toJson();
+  /// Đọc JSON từ Hive/Firestore thành `SavedWord` (gom 4 trường phẳng `ef/interval/repetitions/dueAt` về `Sm2State`).
+  factory SavedWord.fromJson(Map<String, dynamic> json) {
+    final contexts = <WordContext>[];
+    for (final item in json['contexts'] as List? ?? []) {
+      final contextJson = Map<String, dynamic>.from(item as Map);
+      contexts.add(WordContext.fromJson(contextJson));
     }
 
-    // Trường hợp 2: cả 2 cùng sống (hoặc cùng xóa).
-    // Chọn bản có lịch sử ôn nhiều hơn (bằng nhau thì chọn bản sửa sau) làm `winner`
-    // để giữ lịch SM-2 tiến xa hơn, đồng thời gom thêm các câu hát từ bản `other`.
-    final aWins = _compareHistory(a, b) >= 0;
-    final winner = aWins ? a : b;
-    final other = aWins ? b : a;
-    // Giữ mốc tạo sớm nhất (lần đầu lưu từ) và mốc cập nhật muộn nhất.
-    final createdFirst = winner.createdAt < other.createdAt;
-    final updatedLast = winner.updatedAt > other.updatedAt;
-    return winner
-        .copyWith(
-          // Hợp nhất danh sách câu hát từ cả 2 máy để không mất ngữ cảnh nào.
-          contexts: _joinContexts(winner.contexts, other.contexts),
-          createdAt: createdFirst ? winner.createdAt : other.createdAt,
-          updatedAt: updatedLast ? winner.updatedAt : other.updatedAt,
-        )
-        .toJson();
+    final ease = json['ef'] as num?;
+    // JSON không lưu được kiểu `DateTime` nên phải đổi từ số nguyên mili giây (`dueAt`) sang `DateTime`.
+    final sm2 = Sm2State(
+      easeFactor: ease?.toDouble() ?? 2.5,
+      intervalDays: _readInt(json, 'interval'),
+      repetitions: _readInt(json, 'repetitions'),
+      dueAt: DateTime.fromMillisecondsSinceEpoch(_readInt(json, 'dueAt')),
+    );
+
+    return SavedWord(
+      id: json['id'] as String,
+      word: json['word'] as String,
+      ipa: _readText(json, 'ipa'),
+      pos: _readText(json, 'pos'),
+      meaning: _readText(json, 'meaning'),
+      example: _readText(json, 'example'),
+      exampleVi: _readText(json, 'exampleVi'),
+      contexts: contexts,
+      sm2: sm2,
+      reviewCount: _readInt(json, 'reviewCount'),
+      lapses: _readInt(json, 'lapses'),
+      createdAt: _readInt(json, 'createdAt'),
+      updatedAt: _readInt(json, 'updatedAt'),
+      isDeleted: json['isDeleted'] as bool? ?? false,
+    );
   }
 
-  /// Nối 2 danh sách câu hát [first] và [second], tự động loại bỏ câu bị trùng `key`.
-  static List<WordContext> _joinContexts(
-    List<WordContext> first,
-    List<WordContext> second,
-  ) {
-    // Đưa toàn bộ khóa (songId#lineIndex) của danh sách đầu vào Set để tra cứu O(1).
-    final seen = {for (final c in first) c.key};
-    return [
-      ...first,
-      for (final c in second)
-        // `seen.add(c.key)` vừa thêm khóa mới vừa trả về `true` nếu chưa tồn tại,
-        // trả về `false` nếu đã có -> tự động lọc trùng.
-        if (seen.add(c.key)) c,
-    ];
+  /// Chuyển `SavedWord` sang Map JSON phẳng (trải các trường của `sm2` ra cùng cấp) để lưu Hive/Firestore.
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'word': word,
+      'ipa': ipa,
+      'pos': pos,
+      'meaning': meaning,
+      'example': example,
+      'exampleVi': exampleVi,
+      'contexts': contexts.map((c) => c.toJson()).toList(),
+      'ef': sm2.easeFactor,
+      'interval': sm2.intervalDays,
+      'repetitions': sm2.repetitions,
+      'dueAt': sm2.dueAt.millisecondsSinceEpoch,
+      'reviewCount': reviewCount,
+      'lapses': lapses,
+      'createdAt': createdAt,
+      'updatedAt': updatedAt,
+      'isDeleted': isDeleted,
+    };
   }
 
-  /// So sánh tiến độ ôn giữa [a] và [b].
-  /// Quy tắc: trả về số dương (> 0) nếu [a] thắng, số âm (< 0) nếu [b] thắng.
-  /// Ưu tiên bản có `reviewCount` lớn hơn (tránh máy ít ôn ghi đè máy đã ôn nhiều);
-  /// nếu số lần ôn bằng nhau thì so tới thời gian sửa [updatedAt].
-  static int _compareHistory(SavedWord a, SavedWord b) {
-    final reviews = a.reviewCount.compareTo(b.reviewCount);
-    return reviews != 0 ? reviews : _compareUpdated(a, b);
-  }
-
-  /// So sánh thời gian sửa [updatedAt] giữa [a] và [b].
-  /// Nếu trùng cả mili giây thì vẫn phải có quy tắc phân định tất định (deterministic)
-  /// để mọi thiết bị đều chọn giống hệt nhau:
-  /// 1) Ưu tiên bản đã xóa mềm (`isDeleted == true`).
-  /// 2) So sánh chuỗi nội dung JSON (đã bỏ `contexts` và `createdAt`).
-  static int _compareUpdated(SavedWord a, SavedWord b) {
-    final time = a.updatedAt.compareTo(b.updatedAt);
-    if (time != 0) return time;
-    // Cùng thời gian mà khác trạng thái xóa: bản xóa thắng để đồng nhất mọi máy.
-    if (a.isDeleted != b.isDeleted) return a.isDeleted ? 1 : -1;
-
-    // Loại bỏ `contexts` và `createdAt` trước khi so chuỗi vì 2 trường này sẽ
-    // bị gộp/thay đổi sau khi merge -> đảm bảo gọi merge lại vẫn ra cùng thứ tự.
-    String content(SavedWord w) =>
-        (w.toJson()
-              ..remove('contexts')
-              ..remove('createdAt'))
-            .toString();
-    return content(a).compareTo(content(b));
-  }
-
-  /// Tạo bản sao của thẻ với một vài trường được thay đổi; trường nào không
-  /// truyền sẽ giữ nguyên giá trị hiện tại (`?? this.xxx`).
+  /// Ý nghĩa: tạo bản sao của thẻ, chỉ thay những trường được truyền vào (trường khác giữ nguyên).
+  /// Tác dụng: dùng khi thêm câu hát (`save`), cập nhật lịch SM-2 (`review`), xóa mềm (`delete`) và gộp (`mergeJson`).
   SavedWord copyWith({
+    String? meaning,
     List<WordContext>? contexts,
     Sm2State? sm2,
     int? reviewCount,
     int? lapses,
+    int? createdAt,
     int? updatedAt,
     bool? isDeleted,
-    String? meaning,
-    int? createdAt,
-  }) =>
-      SavedWord(
-        id: id,
-        word: word,
-        ipa: ipa,
-        pos: pos,
-        meaning: meaning ?? this.meaning,
-        example: example,
-        exampleVi: exampleVi,
-        contexts: contexts ?? this.contexts,
-        sm2: sm2 ?? this.sm2,
-        reviewCount: reviewCount ?? this.reviewCount,
-        lapses: lapses ?? this.lapses,
-        createdAt: createdAt ?? this.createdAt,
-        updatedAt: updatedAt ?? this.updatedAt,
-        isDeleted: isDeleted ?? this.isDeleted,
-      );
+  }) {
+    return SavedWord(
+      id: id,
+      word: word,
+      ipa: ipa,
+      pos: pos,
+      meaning: meaning ?? this.meaning,
+      example: example,
+      exampleVi: exampleVi,
+      contexts: contexts ?? this.contexts,
+      sm2: sm2 ?? this.sm2,
+      reviewCount: reviewCount ?? this.reviewCount,
+      lapses: lapses ?? this.lapses,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      isDeleted: isDeleted ?? this.isDeleted,
+    );
+  }
+
+  // ------------------------------------------- Gộp thẻ khi đồng bộ nhiều máy
+
+  /// Ý nghĩa: gộp 2 phiên bản [current] và [incoming] của cùng 1 thẻ từ 2 thiết bị.
+  /// Tác dụng: được `SyncService` gọi khi đẩy (Transaction) và kéo về, ngăn máy mới cài
+  /// (0 lần ôn) ghi đè làm mất lịch SM-2 đã ôn nhiều lần trên cloud.
+  /// Đảm bảo giao hoán `merge(A, B) == merge(B, A)` và lũy đẳng `merge(merge(A, B), B) == merge(A, B)`.
+  static Map<String, dynamic> mergeJson(
+    Map<String, dynamic> current,
+    Map<String, dynamic> incoming,
+  ) {
+    final a = SavedWord.fromJson(current);
+    final b = SavedWord.fromJson(incoming);
+
+    // Trường hợp 1: 1 bên xóa mềm, 1 bên còn sống -> bản sửa sau cùng thắng nguyên thẻ.
+    if (a.isDeleted != b.isDeleted) {
+      return _pickNewer(a, b).toJson();
+    }
+
+    // Trường hợp 2: cùng sống (hoặc cùng xóa) -> giữ lịch của bản ôn nhiều hơn, hợp câu hát 2 bên.
+    final winner = _pickMoreReviewed(a, b);
+    // `identical(winner, a)`: kiểm tra `winner` có đúng là `a` không để lấy đối tượng còn lại làm `other`.
+    final other = identical(winner, a) ? b : a;
+    final merged = winner.copyWith(
+      contexts: _joinContexts(winner.contexts, other.contexts),
+      createdAt: math.min(a.createdAt, b.createdAt),
+      updatedAt: math.max(a.updatedAt, b.updatedAt),
+    );
+    return merged.toJson();
+  }
+
+  /// Hàm phụ: chọn bản có `reviewCount` lớn hơn để giữ lịch SM-2; bằng nhau thì gọi `_pickNewer`.
+  static SavedWord _pickMoreReviewed(SavedWord a, SavedWord b) {
+    if (a.reviewCount > b.reviewCount) return a;
+    if (b.reviewCount > a.reviewCount) return b;
+    return _pickNewer(a, b);
+  }
+
+  /// Hàm phụ: chọn bản có `updatedAt` lớn hơn; nếu trùng mili giây vẫn có luật phân định cố định
+  /// (ưu tiên `isDeleted`, rồi so `_contentText`) để mọi máy luôn chọn ra đúng 1 bản giống nhau.
+  static SavedWord _pickNewer(SavedWord a, SavedWord b) {
+    if (a.updatedAt > b.updatedAt) return a;
+    if (b.updatedAt > a.updatedAt) return b;
+
+    // Hai bản sửa cùng lúc: ưu tiên bản đã xóa.
+    if (a.isDeleted && !b.isDeleted) return a;
+    if (b.isDeleted && !a.isDeleted) return b;
+
+    // Vẫn bằng nhau: so chuỗi nội dung theo bảng chữ cái để đảm bảo tính giao hoán.
+    final order = _contentText(a).compareTo(_contentText(b));
+    return order >= 0 ? a : b;
+  }
+
+  /// Hàm phụ: đổi thẻ sang chuỗi để so sánh khi trùng `updatedAt`.
+  /// Lý do bỏ `contexts` và `createdAt`: 2 trường này bị thay đổi sau khi gộp, bỏ ra để gộp lại lần 2 vẫn ra cùng thứ tự.
+  static String _contentText(SavedWord word) {
+    final json = word.toJson();
+    json.remove('contexts');
+    json.remove('createdAt');
+    return json.toString();
+  }
+
+  /// Hàm phụ: nối danh sách câu hát của 2 thiết bị, tự bỏ câu trùng theo `c.key` (`songId#lineIndex`).
+  static List<WordContext> _joinContexts(
+    List<WordContext> first,
+    List<WordContext> second,
+  ) {
+    final joined = [...first];
+    for (final context in second) {
+      final exists = joined.any((c) => c.key == context.key);
+      if (!exists) joined.add(context);
+    }
+    return joined;
+  }
 }

@@ -1,3 +1,13 @@
+// =============================================================================
+// TAB "TỪ VỰNG" - VocabularyScreen (Tầng Presentation)
+// - Nguồn dữ liệu: theo dõi `savedWordsProvider` & `dueWordsProvider` (dựa trên
+//   stream `watch()` của Hive) -> lưu/ôn/xóa/đồng bộ tự động cập nhật màn hình ngay.
+// - Cấu trúc file:
+//   * `filterWords()` & `playWordContext()`: 2 hàm tiện ích dùng chung (cả `ReviewScreen` dùng).
+//   * `VocabularyScreen`: tìm kiếm, lọc theo bài hát, danh sách từ, nút nổi "Ôn X từ".
+//   * `_WordTile`: 1 dòng thẻ từ (vuốt trái để xóa mềm, bấm loa nghe TTS, chạm mở chi tiết).
+//   * `_WordDetail`: bottom sheet xem nghĩa, thông số SM-2, danh sách câu hát + nghe lại đoạn nhạc.
+// =============================================================================
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -9,52 +19,45 @@ import '../../../core/ui/widgets.dart';
 import '../../player/presentation/player_controller.dart';
 import '../domain/saved_word.dart';
 
-// ============================================================================
-// MÀN HÌNH DANH SÁCH TỪ VỰNG ĐÃ LƯU (VocabularyScreen)
-// ============================================================================
-// - Theo dõi `savedWordsProvider` và `dueWordsProvider` (dựa trên stream Hive)
-//   nên tự cập nhật ngay lập tức khi lưu từ, ôn flashcard, xóa từ hoặc đồng bộ.
-// - Cấu trúc file:
-//   * filterWords() / playWordContext(): hàm tiện ích dùng chung (cả ReviewScreen dùng).
-//   * VocabularyScreen: ô tìm kiếm, bộ lọc theo bài hát, danh sách từ, nút "Ôn X từ".
-//   * _WordTile: 1 thẻ từ trong danh sách (vuốt trái để xóa, chạm để xem chi tiết).
-//   * _WordDetail: bottom sheet chi tiết từ (nghĩa, thông số SM-2, các câu hát + nghe lại).
-
-/// Lọc danh sách [words] theo từ khóa tìm kiếm [query] (khớp theo từ tiếng Anh
-/// hoặc nghĩa tiếng Việt, không phân biệt hoa thường) và theo bài hát [songId].
-/// Tách ra làm hàm thuần (top-level) để unit test có thể kiểm thử độc lập.
-List<SavedWord> filterWords(List<SavedWord> words, {String query = '', String? songId}) {
+/// Ý nghĩa: hàm thuần lọc danh sách [words] theo từ khóa [query] (khớp từ tiếng Anh hoặc nghĩa)
+/// và theo mã bài hát [songId] (`null` = lấy tất cả bài).
+/// Tác dụng: tách thành hàm độc lập để dễ đọc và unit test không cần dựng UI.
+List<SavedWord> filterWords(
+  List<SavedWord> words, {
+  String query = '',
+  String? songId,
+}) {
   final q = query.trim().toLowerCase();
-  return words.where((w) {
-    // Nếu đang chọn lọc theo 1 bài hát cụ thể mà từ không thuộc bài đó -> loại.
-    if (songId != null && !w.songIds.contains(songId)) return false;
-    // Nếu không nhập từ khóa tìm kiếm -> giữ lại.
-    if (q.isEmpty) return true;
-    // Khớp một phần trong từ tiếng Anh hoặc trong nghĩa tiếng Việt.
-    return w.word.contains(q) || w.meaning.toLowerCase().contains(q);
-  }).toList();
+
+  final result = <SavedWord>[];
+  for (final word in words) {
+    final matchesSong = songId == null || word.songIds.contains(songId);
+    final matchesQuery =
+        word.word.contains(q) || word.meaning.toLowerCase().contains(q);
+    if (matchesSong && matchesQuery) result.add(word);
+  }
+  return result;
 }
 
-/// Phát lại đúng đoạn nhạc chứa từ vựng dựa trên mốc `startMs`..`endMs` của [WordContext].
-/// Dùng chung cho cả màn chi tiết từ (`_WordDetail`) và màn ôn flashcard (`ReviewScreen`).
-Future<void> playWordContext(WidgetRef ref, WordContext c) async {
-  // Tìm lại bài hát trong thư viện theo `songId`.
-  final song = await ref.read(songRepositoryProvider).byId(c.songId);
+/// Ý nghĩa: phát lại đúng đoạn nhạc chứa câu hát [lyric] từ `startMs` đến `endMs`.
+/// Tác dụng: dùng chung ở cả `_WordDetail` và `ReviewScreen`; tái sử dụng `PlayerController`
+/// của M1 (không tạo thêm trình phát âm thanh thứ 2).
+Future<void> playWordContext(WidgetRef ref, WordContext lyric) async {
+  final song = await ref.read(songRepositoryProvider).byId(lyric.songId);
   if (song == null) {
     showMessage('Bài hát không còn trong thư viện');
     return;
   }
-  // Dùng chung `playerControllerProvider` của M1 (không tạo thêm AudioPlayer thứ 2).
+
   final player = ref.read(playerControllerProvider.notifier);
   await player.open(song);
-  // Phát đúng đoạn từ đầu câu tới cuối câu rồi tự dừng.
   await player.playSegment(
-    Duration(milliseconds: c.startMs),
-    Duration(milliseconds: c.endMs),
+    Duration(milliseconds: lyric.startMs),
+    Duration(milliseconds: lyric.endMs),
   );
 }
 
-/// Tab "Từ vựng" trong thanh điều hướng chính của ứng dụng.
+/// Màn hình chính của Tab "Từ vựng" trong thanh điều hướng dưới.
 class VocabularyScreen extends ConsumerStatefulWidget {
   const VocabularyScreen({super.key});
 
@@ -63,56 +66,64 @@ class VocabularyScreen extends ConsumerStatefulWidget {
 }
 
 class _VocabularyScreenState extends ConsumerState<VocabularyScreen> {
-  String _query = ''; // Nội dung người dùng đang gõ ở ô tìm kiếm
-  String? _songId; // Bài hát đang chọn để lọc (`null` = hiển thị tất cả bài hát)
+  String _query = ''; // Từ khóa đang gõ ở ô tìm kiếm
+  String? _songId; // Bài hát đang chọn lọc; null = tất cả bài
 
-  /// Dựng màn hình gồm AppBar, nút nổi "Ôn X từ" (khi có thẻ đến hạn) và danh sách từ.
+  /// Ý nghĩa: theo dõi toàn bộ thẻ và số thẻ đến hạn ôn để dựng giao diện tự động cập nhật.
   @override
   Widget build(BuildContext context) {
-    // Theo dõi toàn bộ từ đã lưu (AsyncValue) để tự vẽ lại khi dữ liệu đổi.
+    // ref.watch: khi box Hive đổi (lưu/ôn/xóa/sync), màn hình tự vẽ lại ngay.
     final words = ref.watch(savedWordsProvider);
-    // Đếm số thẻ đã đến hạn ôn theo lịch SM-2.
-    final dueCount = (ref.watch(dueWordsProvider).value ?? const []).length;
+    final dueWords = ref.watch(dueWordsProvider).value ?? [];
+    final dueCount = dueWords.length;
+
     return Scaffold(
       appBar: AppBar(title: const Text('Từ vựng')),
-      // Chỉ hiện nút nổi "Ôn X từ" khi có ít nhất 1 thẻ cần ôn.
-      floatingActionButton: dueCount == 0 ? null : _reviewButton(dueCount),
+      // Chỉ hiện nút nổi "Ôn X từ" khi có ít nhất 1 thẻ đã đến hạn theo SM-2.
+      floatingActionButton: dueCount > 0 ? _reviewButton(dueCount) : null,
       body: words.when(
         loading: () => const LoadingView(),
         error: (e, _) => ErrorView(error: e),
-        // Phân biệt 2 trạng thái: chưa lưu từ nào -> hướng dẫn sang thư viện; có từ -> hiện danh sách.
-        data: (all) => all.isEmpty ? _emptyDeck() : _wordList(all, dueCount),
+        data: (allWords) {
+          if (allWords.isEmpty) return _emptyDeck();
+          return _wordList(allWords, dueCount);
+        },
       ),
     );
   }
 
-  /// Nút nổi ở góc dưới phải để mở màn hình ôn flashcard (`Routes.review`).
-  Widget _reviewButton(int dueCount) => FloatingActionButton.extended(
-        key: const Key('start-review'),
-        onPressed: () => context.push(Routes.review),
-        icon: const Icon(Icons.style),
-        label: Text('Ôn $dueCount từ'),
-      );
+  /// Ý nghĩa: nút nổi góc dưới phải, bấm vào mở màn hình ôn flashcard (`Routes.review`).
+  Widget _reviewButton(int dueCount) {
+    return FloatingActionButton.extended(
+      key: const Key('start-review'),
+      // `context.push`: đẩy màn mới đè lên trên nên có nút Back quay lại tab Từ vựng.
+      onPressed: () => context.push(Routes.review),
+      icon: const Icon(Icons.style),
+      label: Text('Ôn $dueCount từ'),
+    );
+  }
 
-  /// Giao diện trống khi người học chưa lưu flashcard nào.
-  Widget _emptyDeck() => EmptyState(
-        icon: Icons.bookmark_border,
-        title: 'Chưa có từ nào',
-        message: 'Mở một bài hát, chạm vào từ trong lời và chọn “Lưu vào flashcard”.',
-        action: FilledButton.tonal(
-          // Điều hướng sang tab thư viện bài hát để bắt đầu học và lưu từ.
-          onPressed: () => context.go(Routes.songs),
-          child: const Text('Đến thư viện bài hát'),
-        ),
-      );
+  /// Ý nghĩa: màn hình trống khi chưa có từ nào, gợi ý nút chuyển sang tab Thư viện bài hát.
+  Widget _emptyDeck() {
+    return EmptyState(
+      icon: Icons.bookmark_border,
+      title: 'Chưa có từ nào',
+      message:
+          'Mở một bài hát, chạm vào từ trong lời và chọn “Lưu vào flashcard”.',
+      action: FilledButton.tonal(
+        // `context.go`: chuyển hẳn sang tab Bài hát (không xếp chồng màn hình như `push`).
+        onPressed: () => context.go(Routes.songs),
+        child: const Text('Đến thư viện bài hát'),
+      ),
+    );
+  }
 
-  /// Giao diện chính khi đã có từ: ô tìm kiếm + dropdown lọc theo bài + thống kê + ListView.
-  Widget _wordList(List<SavedWord> all, int dueCount) {
-    // Áp dụng bộ lọc hiện tại (`_query` và `_songId`).
-    final shown = filterWords(all, query: _query, songId: _songId);
+  /// Ý nghĩa: khung hiển thị khi đã có từ -> ô tìm kiếm + dropdown lọc bài + dòng đếm + ListView.
+  Widget _wordList(List<SavedWord> allWords, int dueCount) {
+    final shownWords = filterWords(allWords, query: _query, songId: _songId);
+
     return Column(
       children: [
-        // Ô nhập từ khóa tìm kiếm theo từ tiếng Anh hoặc nghĩa tiếng Việt.
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
           child: TextField(
@@ -121,128 +132,92 @@ class _VocabularyScreenState extends ConsumerState<VocabularyScreen> {
               hintText: 'Tìm từ hoặc nghĩa',
               prefixIcon: Icon(Icons.search),
             ),
-            onChanged: (v) => setState(() => _query = v),
+            onChanged: (value) => setState(() => _query = value),
           ),
         ),
-        // Hàng lọc theo bài hát và dòng đếm "đang hiện / tổng số · số từ cần ôn".
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(children: [
-            Expanded(child: _songFilter(all)),
-            const SizedBox(width: 12),
-            Text('${shown.length}/${all.length} từ · $dueCount cần ôn',
-                style: Theme.of(context).textTheme.labelMedium),
-          ]),
+          child: Row(
+            children: [
+              Expanded(child: _songFilter(allWords)),
+              const SizedBox(width: 12),
+              Text(
+                '${shownWords.length}/${allWords.length} từ · $dueCount cần ôn',
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+            ],
+          ),
         ),
-        // Danh sách thẻ từ (hoặc thông báo không tìm thấy nếu lọc ra rỗng).
         Expanded(
-          child: shown.isEmpty
+          child: shownWords.isEmpty
               ? const EmptyState(
-                  icon: Icons.search_off, title: 'Không tìm thấy từ phù hợp')
+                  icon: Icons.search_off,
+                  title: 'Không tìm thấy từ phù hợp',
+                )
+              // `ListView.builder`: chỉ dựng những thẻ đang hiện trong khung nhìn -> cuộn mượt dù có hàng trăm từ.
               : ListView.builder(
-                  // Chừa đáy 96px để phần tử cuối không bị nút nổi "Ôn X từ" che mất.
+                  // Chừa 96px ở đáy để nút nổi "Ôn X từ" không che mất thẻ cuối danh sách.
                   padding: const EdgeInsets.fromLTRB(12, 4, 12, 96),
-                  itemCount: shown.length,
-                  itemBuilder: (_, i) => _WordTile(word: shown[i]),
+                  itemCount: shownWords.length,
+                  itemBuilder: (_, i) => _WordTile(word: shownWords[i]),
                 ),
         ),
       ],
     );
   }
 
-  /// Dropdown lọc từ vựng theo bài hát.
-  /// Chỉ gom danh sách các bài hát mà người học thực sự có lưu từ bên trong.
-  Widget _songFilter(List<SavedWord> all) {
-    // Dựng Map `songId -> songTitle` từ tất cả ngữ cảnh của các thẻ đã lưu
-    // (tự động loại trùng nếu nhiều từ cùng nằm trong 1 bài).
-    final titleById = <String, String>{
-      for (final w in all)
-        for (final c in w.contexts) c.songId: c.songTitle,
-    };
+  /// Ý nghĩa: dropdown lọc theo bài hát, tự gom danh sách các bài thực sự có từ đã lưu.
+  Widget _songFilter(List<SavedWord> allWords) {
+    // Dùng Map `songId -> songTitle` để tự động loại trùng bài hát.
+    final songTitles = <String, String>{};
+    for (final word in allWords) {
+      for (final lyric in word.contexts) {
+        songTitles[lyric.songId] = lyric.songTitle;
+      }
+    }
+
     return DropdownButton<String?>(
       isExpanded: true,
       value: _songId,
       hint: const Text('Tất cả bài hát'),
       items: [
         const DropdownMenuItem(value: null, child: Text('Tất cả bài hát')),
-        for (final song in titleById.entries)
+        for (final song in songTitles.entries)
           DropdownMenuItem(
             value: song.key,
             child: Text(song.value, overflow: TextOverflow.ellipsis),
           ),
       ],
-      onChanged: (v) => setState(() => _songId = v),
+      onChanged: (value) => setState(() => _songId = value),
     );
   }
 }
 
-/// Một dòng (Card) đại diện cho một thẻ từ vựng trong danh sách.
-/// Hỗ trợ: chạm để mở chi tiết, bấm loa nghe phát âm, vuốt sang trái để xóa.
+/// 1 thẻ từ trong danh sách: hỗ trợ nghe phát âm, chạm mở chi tiết và vuốt trái để xóa mềm.
 class _WordTile extends ConsumerWidget {
   const _WordTile({required this.word});
 
   final SavedWord word;
 
-  /// Hộp thoại xác nhận trước khi xóa từ để tránh thao tác nhầm.
-  /// Trả về `true` nếu người dùng bấm "Xóa", ngược lại `false`.
-  Future<bool> _confirmDelete(BuildContext context) async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text('Xóa “${word.word}”?'),
-          content: const Text('Từ sẽ bị xóa khỏi flashcard và lịch ôn tập.'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Hủy')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Xóa')),
-          ],
-        ),
-      ) ??
-      false;
-
-  /// Mở bottom sheet [_WordDetail] hiển thị đầy đủ thông tin và các câu hát của từ.
-  void _openDetail(BuildContext context, WidgetRef ref) {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (_) => _WordDetail(
-        word: word,
-        // Khi bấm "Xóa từ" bên trong sheet chi tiết: đóng sheet -> hỏi xác nhận -> xóa mềm.
-        onDelete: () async {
-          Navigator.pop(context);
-          if (await _confirmDelete(context)) {
-            await ref.read(vocabularyRepositoryProvider).delete(word.id);
-          }
-        },
-      ),
-    );
-  }
-
-  /// Vẽ thẻ từ bọc trong [Dismissible] để hỗ trợ cử chỉ vuốt sang trái xóa.
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
+    // Dismissible: bọc Card để hỗ trợ cử chỉ vuốt sang trái xóa.
+    // `confirmDismiss` chạy trước để hỏi xác nhận; chỉ khi trả `true` thì `onDismissed` mới chạy.
     return Dismissible(
-      // Key duy nhất theo id từ để Flutter quản lý hiệu ứng vuốt xóa chính xác.
       key: Key('word-${word.id}'),
-      // Chỉ cho vuốt từ phải sang trái (`endToStart`).
-      direction: DismissDirection.endToStart,
-      // Nền đỏ kèm biểu tượng thùng rác lộ ra khi người dùng kéo thẻ sang trái.
-      background: Container(
-        alignment: Alignment.centerRight,
-        padding: const EdgeInsets.only(right: 24),
-        color: theme.colorScheme.errorContainer,
-        child: const Icon(Icons.delete),
-      ),
-      // Hỏi xác nhận trước khi hoàn tất cử chỉ vuốt; trả về false thì thẻ trượt về chỗ cũ.
+      direction: DismissDirection.endToStart, // Chỉ cho vuốt từ phải sang trái
+      background: _deleteBackground(context),
       confirmDismiss: (_) => _confirmDelete(context),
-      // Khi xác nhận xóa -> gọi `delete()` (xóa mềm) trong Repository.
-      onDismissed: (_) => ref.read(vocabularyRepositoryProvider).delete(word.id),
+      onDismissed: (_) => _deleteWord(ref),
       child: Card(
         margin: const EdgeInsets.symmetric(vertical: 4),
         child: ListTile(
-          title: _title(theme.textTheme),
-          subtitle: Text(_subtitle(), maxLines: 3, overflow: TextOverflow.ellipsis),
+          title: _title(context),
+          subtitle: Text(
+            _subtitle(),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+          ),
           isThreeLine: true,
           trailing: IconButton(
             tooltip: 'Nghe phát âm',
@@ -255,33 +230,99 @@ class _WordTile extends ConsumerWidget {
     );
   }
 
-  /// Hàng tiêu đề của thẻ: từ tiếng Anh in đậm đặt cạnh phiên âm IPA (co gọn nếu dài).
-  Widget _title(TextTheme text) => Row(children: [
+  /// Nền đỏ kèm biểu tượng thùng rác lộ ra phía sau khi người dùng kéo vuốt sang trái.
+  Widget _deleteBackground(BuildContext context) {
+    return Container(
+      alignment: Alignment.centerRight,
+      padding: const EdgeInsets.only(right: 24),
+      color: Theme.of(context).colorScheme.errorContainer,
+      child: const Icon(Icons.delete),
+    );
+  }
+
+  /// Hàng tiêu đề của thẻ: từ tiếng Anh in đậm đặt cạnh phiên âm IPA.
+  Widget _title(BuildContext context) {
+    return Row(
+      children: [
         Flexible(
-          child: Text(word.word,
-              style: const TextStyle(fontWeight: FontWeight.w700),
-              overflow: TextOverflow.ellipsis),
+          child: Text(
+            word.word,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
         const SizedBox(width: 8),
         if (word.ipa.isNotEmpty)
           Flexible(
-            child: Text(word.ipa,
-                style: text.bodySmall, overflow: TextOverflow.ellipsis),
+            child: Text(
+              word.ipa,
+              style: Theme.of(context).textTheme.bodySmall,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-      ]);
+      ],
+    );
+  }
 
-  /// Chuỗi phụ 2 dòng: dòng 1 là nghĩa tiếng Việt, dòng 2 là trạng thái lịch ôn SM-2
-  /// và số câu hát đã lưu. Ví dụ: "êm đềm\nÔn lại: 27/12 · 2 câu hát".
+  /// Ý nghĩa: tạo dòng phụ gồm nghĩa tiếng Việt + trạng thái lịch ôn SM-2 + số câu hát đã lưu.
   String _subtitle() {
-    final schedule = word.sm2.isDue(DateTime.now())
-        ? 'Cần ôn ngay'
-        : 'Ôn lại: ${DateFormat('dd/MM').format(word.sm2.dueAt)}';
+    String schedule;
+    if (word.sm2.isDue(DateTime.now())) {
+      schedule = 'Cần ôn ngay';
+    } else {
+      schedule = 'Ôn lại: ${DateFormat('dd/MM').format(word.sm2.dueAt)}';
+    }
     return '${word.meaning}\n$schedule · ${word.contexts.length} câu hát';
+  }
+
+  /// Ý nghĩa: mở bottom sheet `_WordDetail` xem toàn bộ chi tiết thẻ và danh sách câu hát.
+  void _openDetail(BuildContext context, WidgetRef ref) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => _WordDetail(
+        word: word,
+        onDelete: () async {
+          Navigator.pop(context); // Đóng sheet chi tiết trước rồi mới hiện hộp thoại hỏi xóa
+          final confirmed = await _confirmDelete(context);
+          if (confirmed) await _deleteWord(ref);
+        },
+      ),
+    );
+  }
+
+  /// Gọi `VocabularyRepository.delete()` để xóa mềm (`isDeleted = true`) và xếp hàng đồng bộ.
+  Future<void> _deleteWord(WidgetRef ref) {
+    return ref.read(vocabularyRepositoryProvider).delete(word.id);
+  }
+
+  /// Ý nghĩa: hiện hộp thoại xác nhận trước khi xóa để tránh vuốt nhầm.
+  /// Tác dụng: trả `true` nếu bấm "Xóa", trả `false` nếu bấm "Hủy" hoặc chạm ra ngoài.
+  Future<bool> _confirmDelete(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Xóa “${word.word}”?'),
+        content: const Text('Từ sẽ bị xóa khỏi flashcard và lịch ôn tập.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Xóa'),
+          ),
+        ],
+      ),
+    );
+    // Chạm ra ngoài hộp thoại thì confirmed = null -> coi như không xóa.
+    return confirmed ?? false;
   }
 }
 
-/// Bottom sheet chi tiết một flashcard: hiển thị nghĩa, ví dụ, thông số SM-2
-/// (EF, khoảng cách ngày, số lần ôn), danh sách câu hát kèm nút phát lại đoạn nhạc và nút xóa.
+/// Bottom sheet chi tiết 1 thẻ: hiện nghĩa, ví dụ, thông số SM-2, tất cả câu hát + nút nghe lại và nút xóa.
 class _WordDetail extends ConsumerWidget {
   const _WordDetail({required this.word, required this.onDelete});
 
@@ -291,33 +332,45 @@ class _WordDetail extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final text = Theme.of(context).textTheme;
+    final ease = word.sm2.easeFactor.toStringAsFixed(2);
+
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Phần 1: Từ gốc, phiên âm, từ loại, nghĩa và câu ví dụ.
-            Text(word.word, style: text.headlineSmall?.copyWith(fontWeight: FontWeight.w800)),
+            // Khối 1: Từ, phiên âm, từ loại, nghĩa và ví dụ.
+            Text(
+              word.word,
+              style: text.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
+            ),
             Text('${word.ipa}  ${word.pos}', style: text.bodyMedium),
             const SizedBox(height: 8),
             Text(word.meaning, style: text.titleMedium),
             if (word.example.isNotEmpty) ...[
               const SizedBox(height: 8),
-              Text(word.example, style: const TextStyle(fontStyle: FontStyle.italic)),
+              Text(
+                word.example,
+                style: const TextStyle(fontStyle: FontStyle.italic),
+              ),
               Text(word.exampleVi, style: text.bodySmall),
             ],
             const Divider(height: 24),
 
-            // Phần 2: Thông số lịch ôn SM-2 hiện tại để người học (và giảng viên) thấy rõ thuật toán hoạt động.
-            Text('Lịch ôn SM-2: EF ${word.sm2.easeFactor.toStringAsFixed(2)} · '
-                'khoảng cách ${word.sm2.intervalDays} ngày · đã ôn ${word.reviewCount} lần'),
+            // Khối 2: Thông số SM-2 hiện tại (giúp người học và giảng viên kiểm chứng thuật toán).
+            Text(
+              'Lịch ôn SM-2: EF $ease · '
+              'khoảng cách ${word.sm2.intervalDays} ngày · '
+              'đã ôn ${word.reviewCount} lần',
+            ),
             const SizedBox(height: 12),
 
-            // Phần 3: Tất cả các câu hát chứa từ này, mỗi câu có nút nghe lại đúng đoạn nhạc.
+            // Khối 3: Danh sách các câu hát chứa từ này, mỗi câu có nút nghe lại đoạn nhạc.
             Text('Câu hát chứa từ', style: text.labelLarge),
-            for (final c in word.contexts) _lyricTile(ref, c),
+            for (final lyric in word.contexts) _lyricTile(ref, lyric),
             const SizedBox(height: 8),
+
             OutlinedButton.icon(
               onPressed: onDelete,
               icon: const Icon(Icons.delete_outline),
@@ -329,15 +382,20 @@ class _WordDetail extends ConsumerWidget {
     );
   }
 
-  /// Một dòng câu hát trong sheet chi tiết, kèm nút phát lại đoạn nhạc tương ứng.
-  Widget _lyricTile(WidgetRef ref, WordContext c) => ListTile(
-        contentPadding: EdgeInsets.zero,
-        title: Text(c.line),
-        subtitle: Text('${c.songTitle}${c.lineVi.isNotEmpty ? '\n${c.lineVi}' : ''}'),
-        trailing: IconButton(
-          tooltip: 'Phát đoạn nhạc chứa từ',
-          icon: const Icon(Icons.play_circle_outline),
-          onPressed: () => playWordContext(ref, c),
-        ),
-      );
+  /// Một dòng câu hát trong sheet chi tiết, kèm nút Play gọi `playWordContext()` nghe lại đoạn nhạc.
+  Widget _lyricTile(WidgetRef ref, WordContext lyric) {
+    var subtitle = lyric.songTitle;
+    if (lyric.lineVi.isNotEmpty) subtitle += '\n${lyric.lineVi}';
+
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(lyric.line),
+      subtitle: Text(subtitle),
+      trailing: IconButton(
+        tooltip: 'Phát đoạn nhạc chứa từ',
+        icon: const Icon(Icons.play_circle_outline),
+        onPressed: () => playWordContext(ref, lyric),
+      ),
+    );
+  }
 }

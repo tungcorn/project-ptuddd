@@ -1,16 +1,15 @@
+// =============================================================================
+// TỪ ĐIỂN OFFLINE ANH - VIỆT (Tầng Domain - chỉ tra cứu, không đụng UI/Hive)
+// - Ai gọi file này: `dictionaryProvider` (đọc JSON lúc mở app) và
+//   `WordLookupSheet` (gọi `dict.lookup(word)` khi người học chạm 1 từ).
+// - Luồng xử lý: chạm "stars" -> đổi chữ thường -> tìm từ gốc "star" (3 cách)
+//   -> trả về LookupResult(surface, lemma, entry) để hiện nghĩa và làm ID thẻ.
+// =============================================================================
 import 'dart:convert';
 
 import '../../../core/text/text_utils.dart';
 
-// ============================================================================
-// TỪ ĐIỂN OFFLINE ANH - VIỆT
-// ============================================================================
-// - Nhiệm vụ: nhận từ người học chạm vào trong lời bài hát (ví dụ "stars",
-//   "walking"), tìm ra "từ gốc" (lemma: "star", "walk") cùng nghĩa/phiên âm.
-// - Ý nghĩa thiết kế: lấy `lemma` làm khóa duy nhất (id) cho flashcard, giúp
-//   "stars" và "star" gom chung vào 1 thẻ thay vì tạo 2 thẻ trùng lặp.
-
-/// Đại diện cho một mục từ đầy đủ trong từ điển Anh – Việt.
+/// Mô hình 1 mục từ trong từ điển Anh - Việt (từ gốc, phiên âm, từ loại, nghĩa, ví dụ).
 class DictionaryEntry {
   const DictionaryEntry({
     required this.lemma,
@@ -21,169 +20,152 @@ class DictionaryEntry {
     this.exampleVi = '',
   });
 
-  final String lemma; // Từ gốc (vd: "star")
-  final String ipa; // Phiên âm quốc tế (vd: "/stɑːr/")
-  final String pos; // Từ loại (vd: "noun", "verb")
+  final String lemma; // Từ gốc: "star"
+  final String ipa; // Phiên âm: "/stɑːr/"
+  final String pos; // Từ loại: "noun"
   final String vi; // Nghĩa tiếng Việt
-  final String example; // Câu ví dụ tiếng Anh (có thể rỗng)
-  final String exampleVi; // Bản dịch câu ví dụ tiếng Việt (có thể rỗng)
+  final String example; // Câu ví dụ
+  final String exampleVi; // Bản dịch câu ví dụ
 
-  /// Chuyển một bản ghi JSON trong `dictionary.json` thành [DictionaryEntry].
-  /// [lemma] là key của map bên ngoài nên truyền riêng vào; các trường thiếu
-  /// sẽ mặc định là chuỗi rỗng `''` để tránh lỗi null.
-  factory DictionaryEntry.fromJson(String lemma, Map<String, dynamic> j) =>
-      DictionaryEntry(
-        lemma: lemma,
-        ipa: j['ipa'] as String? ?? '',
-        pos: j['pos'] as String? ?? '',
-        vi: j['vi'] as String? ?? '',
-        example: j['example'] as String? ?? '',
-        exampleVi: j['exampleVi'] as String? ?? '',
-      );
+  /// Ý nghĩa: chuyển 1 mục từ dạng Map JSON (đọc từ dictionary.json) sang object Dart.
+  /// Tác dụng: trường nào trong JSON bị thiếu sẽ tự gán chuỗi rỗng '' để tránh lỗi null.
+  factory DictionaryEntry.fromJson(String lemma, Map<String, dynamic> json) {
+    return DictionaryEntry(
+      lemma: lemma,
+      ipa: json['ipa'] as String? ?? '',
+      pos: json['pos'] as String? ?? '',
+      vi: json['vi'] as String? ?? '',
+      example: json['example'] as String? ?? '',
+      exampleVi: json['exampleVi'] as String? ?? '',
+    );
+  }
 }
 
-/// Kết quả trả về sau khi tra một từ trong [SongDictionary.lookup].
+/// Kết quả trả về sau khi tra 1 từ, gửi cho `WordLookupSheet` hiển thị và lưu thẻ.
 class LookupResult {
   const LookupResult({required this.surface, required this.lemma, this.entry});
 
-  /// Dạng từ đúng như xuất hiện trong lời bài hát (đã chuẩn hóa chữ thường,
-  /// bỏ dấu câu ở hai đầu), ví dụ "stars".
-  final String surface;
+  final String surface; // Từ nguyên văn trong lời bài hát (đã đổi chữ thường): "stars"
+  final String lemma; // Từ gốc tìm/đoán được (dùng làm ID thẻ chống trùng): "star"
+  final DictionaryEntry? entry; // Nghĩa từ điển; bằng null nếu từ điển offline chưa có
 
-  /// Từ gốc tìm được hoặc đoán được, ví dụ "star".
-  final String lemma;
-
-  /// Thông tin nghĩa từ điển; bằng `null` nếu từ này không có trong từ điển offline.
-  final DictionaryEntry? entry;
-
-  /// Tiện ích kiểm tra nhanh xem có tra thấy nghĩa trong từ điển hay không.
+  /// Tác dụng: kiểm tra nhanh xem từ có trong từ điển offline hay không.
   bool get found => entry != null;
 }
 
-/// Từ điển offline nạp từ `assets/content/dictionary.json`.
-/// Cấu trúc file JSON gồm 2 bảng (Map):
-/// - `forms`: ánh xạ dạng biến thể -> từ gốc (vd: `"stars": "star"`, `"went": "go"`).
-/// - `entries`: ánh xạ từ gốc -> đối tượng chứa ipa, pos, vi, example...
+/// Kho từ điển offline đọc từ `assets/content/dictionary.json`, gồm 2 bảng Map:
+/// - `_forms`: từ đã chia/biến đổi -> từ gốc (vd: "went" -> "go", "stars" -> "star")
+/// - `_entries`: từ gốc -> chi tiết nghĩa `DictionaryEntry`
 class SongDictionary {
-  /// Constructor riêng tư (`._`) để bắt buộc khởi tạo qua [fromJsonString].
+  /// Constructor riêng tư (`._`): ép mọi nơi phải tạo từ điển qua `fromJsonString`.
   SongDictionary._(this._forms, this._entries);
 
-  /// Phân tích chuỗi JSON đọc từ asset thành đối tượng [SongDictionary].
-  factory SongDictionary.fromJsonString(String source) {
-    // Giải mã chuỗi JSON thành Map Dart.
-    final json = jsonDecode(source) as Map<String, dynamic>;
-    return SongDictionary._(
-      // Ép kiểu bảng `forms` về Map<String, String> để tra cứu O(1).
-      Map<String, String>.from(json['forms'] as Map),
-      // Duyệt từng mục trong bảng `entries` để dựng Map<String, DictionaryEntry>.
-      {
-        for (final e in (json['entries'] as Map).entries)
-          e.key as String: DictionaryEntry.fromJson(
-            e.key as String,
-            // Bọc Map.from để đảm bảo key là String thay vì dynamic.
-            Map<String, dynamic>.from(e.value as Map),
-          ),
-      },
-    );
-  }
-
-  /// Bảng ánh xạ biến thể -> từ gốc (vd: "crying" -> "cry").
   final Map<String, String> _forms;
-
-  /// Bảng ánh xạ từ gốc -> chi tiết nghĩa.
   final Map<String, DictionaryEntry> _entries;
 
-  /// Tổng số từ gốc có trong từ điển (dùng cho thống kê/test).
+  /// Ý nghĩa: đọc toàn bộ chuỗi file `dictionary.json` thành đối tượng `SongDictionary`.
+  /// Tác dụng: được `dictionaryProvider` gọi 1 lần duy nhất để nạp từ điển vào RAM.
+  factory SongDictionary.fromJsonString(String source) {
+    final json = jsonDecode(source) as Map<String, dynamic>;
+    final forms = Map<String, String>.from(json['forms'] as Map);
+    final rawEntries = Map<String, dynamic>.from(json['entries'] as Map);
+
+    final entries = <String, DictionaryEntry>{};
+    rawEntries.forEach((lemma, value) {
+      final entryJson = Map<String, dynamic>.from(value as Map);
+      entries[lemma] = DictionaryEntry.fromJson(lemma, entryJson);
+    });
+
+    return SongDictionary._(forms, entries);
+  }
+
+  /// Tác dụng: trả về tổng số từ gốc trong từ điển (dùng cho test/thống kê).
   int get size => _entries.length;
 
-  /// Tra trực tiếp mục từ bằng từ gốc [lemma] (chuẩn hóa trước khi tra).
+  /// Ý nghĩa: lấy trực tiếp mục từ khi đã biết chắc từ gốc `lemma`.
   DictionaryEntry? entry(String lemma) => _entries[normalizeWord(lemma)];
 
-  /// Tra cứu một từ [word] người học vừa chạm vào.
-  /// Chiến lược 3 tầng từ chính xác nhất -> dự phòng (fallback):
-  /// 1) Tra trong bảng biến thể `_forms` (xử lý tốt cả từ bất quy tắc như went -> go).
-  /// 2) Tra thẳng trong bảng từ gốc `_entries`.
-  /// 3) Đoán từ gốc bằng luật cắt hậu tố (-s, -es, -ed, -ing, -ly...) qua [guessLemmas].
-  /// Nếu cả 3 đều không thấy, trả về [LookupResult] với `entry = null` để UI
-  /// cho phép người học tự nhập nghĩa hoặc bấm dịch máy.
+  /// Ý nghĩa: hàm tra từ chính khi người học chạm 1 từ trong lời bài hát.
+  /// Tác dụng: thử lần lượt 3 cách từ chính xác nhất đến đoán theo luật, thấy là trả ngay;
+  /// nếu cả 3 đều không có thì trả `entry = null` để UI bật Dịch máy hoặc tự nhập nghĩa.
   LookupResult lookup(String word) {
-    // Chuẩn hóa từ đầu vào: đổi chữ thường, loại bỏ ký tự thừa hai đầu.
-    final w = normalizeWord(word);
+    final w = normalizeWord(word); // Đổi chữ thường & chuẩn hóa dấu nháy
 
-    // Cách 1: kiểm tra xem `w` có phải dạng biến thể đã biết trong `_forms` không.
+    // Cách 1: từ đã biến đổi có sẵn trong bảng `_forms` (vd "went" -> "go").
     final lemma = _forms[w];
     if (lemma != null && _entries.containsKey(lemma)) {
       return LookupResult(surface: w, lemma: lemma, entry: _entries[lemma]);
     }
 
-    // Cách 2: bản thân `w` đã là từ gốc có sẵn trong `_entries`.
+    // Cách 2: từ người học chạm chính là từ gốc trong `_entries` (vd "star").
     if (_entries.containsKey(w)) {
       return LookupResult(surface: w, lemma: w, entry: _entries[w]);
     }
 
-    // Cách 3: sinh danh sách ứng viên từ gốc bằng luật cắt đuôi tiếng Anh.
+    // Cách 3: cắt hậu tố tiếng Anh bằng `guessLemmas` rồi tra lại (vd "diamonds" -> "diamond").
     final guesses = guessLemmas(w);
     for (final guess in guesses) {
-      // Thử ánh xạ thêm qua `_forms` (phòng trường hợp sau khi cắt vẫn là biến thể)
-      // rồi tìm trong `_entries`.
+      // `??`: nếu sau khi cắt đuôi vẫn là biến thể trong `_forms` thì đổi tiếp, không thì dùng `guess`.
       final candidate = _forms[guess] ?? guess;
-      final found = _entries[candidate];
-      if (found != null) {
-        return LookupResult(surface: w, lemma: candidate, entry: found);
+      final entry = _entries[candidate];
+      if (entry != null) {
+        return LookupResult(surface: w, lemma: candidate, entry: entry);
       }
     }
 
-    // Không tìm thấy trong từ điển offline: trả về `entry = null`.
-    // Nếu đoán được ứng viên thì lấy ứng viên đầu làm lemma gợi ý, ngược lại giữ nguyên `w`.
-    return LookupResult(surface: w, lemma: guesses.isEmpty ? w : guesses.first);
+    // Không có trong từ điển offline -> vẫn trả `lemma` đoán tốt nhất để làm ID thẻ.
+    if (guesses.isEmpty) return LookupResult(surface: w, lemma: w);
+    return LookupResult(surface: w, lemma: guesses.first);
   }
 
-  /// Sinh danh sách các từ gốc khả dĩ của [w] bằng luật hình thái tiếng Anh cơ bản.
-  /// Các ứng viên có độ tin cậy cao hơn được thêm vào trước.
+  /// Ý nghĩa: sinh danh sách các từ gốc khả dĩ của [w] bằng luật cắt đuôi tiếng Anh.
+  /// Tác dụng: giúp tra được cả những từ chia số nhiều/thì/trạng từ không nằm sẵn trong `_forms`.
   static List<String> guessLemmas(String w) {
-    final out = <String>[];
+    final guesses = <String>[];
 
-    // Hàm phụ thêm ứng viên: chỉ nhận từ dài >= 2 ký tự, khác từ gốc và chưa bị trùng.
-    void add(String s) {
-      if (s.length >= 2 && s != w && !out.contains(s)) out.add(s);
+    if (w.endsWith("'s")) guesses.add(_cutEnd(w, 2)); // mother's -> mother
+    if (w.endsWith('ies')) guesses.add('${_cutEnd(w, 3)}y'); // skies -> sky
+    if (w.endsWith('es')) guesses.add(_cutEnd(w, 2)); // watches -> watch
+    if (w.endsWith('s') && !w.endsWith('ss')) {
+      guesses.add(_cutEnd(w, 1)); // stars -> star (tránh cắt "glass" -> "glas")
     }
+    if (w.endsWith('ied')) guesses.add('${_cutEnd(w, 3)}y'); // cried -> cry
+    if (w.endsWith('ed')) guesses.addAll(_verbGuesses(_cutEnd(w, 2)));
+    if (w.endsWith('ing')) guesses.addAll(_verbGuesses(_cutEnd(w, 3)));
+    if (w.endsWith('est')) guesses.add(_cutEnd(w, 3)); // brightest -> bright
+    if (w.endsWith('er')) guesses.add(_cutEnd(w, 2)); // faster -> fast
+    if (w.endsWith('ly')) guesses.add(_cutEnd(w, 2)); // softly -> soft
 
-    // Hàm phụ cắt bỏ `count` ký tự ở cuối từ `w`.
-    String cut(int count) => w.substring(0, w.length - count);
-
-    // Hàm phụ tách gốc động từ cho đuôi -ed và -ing:
-    // - walked -> walk (giữ nguyên thân `stem`)
-    // - loved  -> love (thêm lại chữ `e` bị lược)
-    // - stopped -> stop (bỏ phụ âm cuối bị gấp đôi: `stopp` -> `stop`)
-    void addVerbStem(String stem) {
-      add(stem);
-      add('${stem}e');
-      // Kiểm tra 2 ký tự cuối của thân có giống nhau không (vd: "stopp", "runn").
-      final doubled =
-          stem.length > 2 && stem[stem.length - 1] == stem[stem.length - 2];
-      if (doubled) add(stem.substring(0, stem.length - 1));
+    // Lọc sạch: bỏ từ quá ngắn (<2 ký tự), bỏ từ giống hệt đầu vào và bỏ kết quả trùng.
+    final result = <String>[];
+    for (final guess in guesses) {
+      if (guess.length < 2) continue;
+      if (guess == w) continue;
+      if (result.contains(guess)) continue;
+      result.add(guess);
     }
+    return result;
+  }
 
-    // Sở hữu cách: "mother's" -> "mother".
-    if (w.endsWith("'s")) add(cut(2));
-    // Số nhiều/động từ ngôi 3 kết thúc bằng -ies: "skies" -> "sky".
-    if (w.endsWith('ies')) add('${cut(3)}y');
-    // Hậu tố -es: "watches" -> "watch".
-    if (w.endsWith('es')) add(cut(2));
-    // Hậu tố -s nhưng tránh cắt từ tận cùng -ss (vd: "glass" không cắt thành "glas").
-    if (w.endsWith('s') && !w.endsWith('ss')) add(cut(1));
-    // Quá khứ -ied: "cried" -> "cry".
-    if (w.endsWith('ied')) add('${cut(3)}y');
-    // Quá khứ/phân từ -ed: áp dụng cả 3 biến thể gốc động từ.
-    if (w.endsWith('ed')) addVerbStem(cut(2));
-    // Dạng tiếp diễn -ing: áp dụng cả 3 biến thể gốc động từ.
-    if (w.endsWith('ing')) addVerbStem(cut(3));
-    // So sánh nhất -est: "brightest" -> "bright".
-    if (w.endsWith('est')) add(cut(3));
-    // So sánh hơn / danh từ chỉ người -er: "faster" -> "fast".
-    if (w.endsWith('er')) add(cut(2));
-    // Trạng từ -ly: "softly" -> "soft".
-    if (w.endsWith('ly')) add(cut(2));
-    return out;
+  /// Hàm phụ: cắt bỏ [count] ký tự ở cuối chuỗi [word] cho code trong `guessLemmas` gọn gàng.
+  static String _cutEnd(String word, int count) {
+    return word.substring(0, word.length - count);
+  }
+
+  /// Hàm phụ: sinh tối đa 3 dạng động từ gốc sau khi đã cắt đuôi `-ed` hoặc `-ing`.
+  /// Tác dụng: xử lý đủ 3 trường hợp động từ tiếng Anh (walked->walk, loved->love, stopped->stop).
+  static List<String> _verbGuesses(String stem) {
+    final guesses = [
+      stem, // walked -> walk
+      '${stem}e', // loved -> lov -> love
+    ];
+
+    // Nếu 2 chữ cuối của thân giống nhau (vd "stopp", "runn") -> bỏ bớt 1 chữ -> "stop", "run".
+    if (stem.length > 2) {
+      final last = stem[stem.length - 1];
+      final beforeLast = stem[stem.length - 2];
+      if (last == beforeLast) guesses.add(_cutEnd(stem, 1));
+    }
+    return guesses;
   }
 }

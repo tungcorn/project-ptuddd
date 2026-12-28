@@ -118,27 +118,28 @@ flowchart LR
   - `class LookupResult`: kết quả tra gồm `surface` (dạng xuất hiện trong bài, vd `"stars"`), `lemma` (từ gốc, vd `"star"`), `entry` (`null` nếu không có trong từ điển offline), getter `found`.
   - `SongDictionary.fromJsonString(source)`: giải mã JSON thành 2 bảng tra nhanh `O(1)`: `_forms` (biến thể → từ gốc) và `_entries` (từ gốc → nghĩa).
   - `entry(lemma)`: tra trực tiếp mục từ theo từ gốc.
-  - `lookup(word)`: chiến lược tra 3 tầng từ chắc chắn đến phỏng đoán: (1) tra bảng `_forms` (xử lý được cả bất quy tắc như `went -> go`) → (2) tra thẳng `_entries` → (3) gọi `guessLemmas()` cắt đuôi để tìm. Không thấy thì trả `entry = null` để UI bật dịch máy/nhập tay.
-  - `guessLemmas(w)`: sinh ứng viên từ gốc theo luật hậu tố tiếng Anh (`'s`, `-ies`, `-es`, `-s`, `-ied`, `-ed`, `-ing`, `-est`, `-er`, `-ly`), có xử lý tách gốc động từ (vd `loved -> love`, `stopped -> stop`).
+  - `lookup(word)`: chiến lược tra 3 cách từ chắc chắn đến phỏng đoán: (1) tra bảng `_forms` (xử lý được cả bất quy tắc như `went -> go`) → (2) tra thẳng `_entries` → (3) gọi `guessLemmas()` cắt đuôi để tìm. Không thấy thì trả `entry = null` để UI bật dịch máy/nhập tay.
+  - `guessLemmas(w)`, `_cutEnd(word, count)`, `_verbGuesses(stem)`: sinh ứng viên từ gốc theo luật hậu tố tiếng Anh (`'s`, `-ies`, `-es`, `-s`, `-ied`, `-ed`, `-ing`, `-est`, `-er`, `-ly`), xử lý đủ 3 dạng thân động từ (`walked -> walk`, `loved -> love`, `stopped -> stop`).
 
 ### 3.3. [saved_word.dart](src/lib/features/vocabulary/domain/saved_word.dart)
 - **Ý nghĩa file:** Định nghĩa cấu trúc dữ liệu của một flashcard (`SavedWord`), câu hát chứa từ (`WordContext`) và thuật toán gộp xung đột (`mergeJson`) khi đồng bộ giữa nhiều thiết bị.
 - **Thành phần & tác dụng chính:**
+  - `_readInt(json, key)` & `_readText(json, key)`: hàm phụ đọc an toàn số nguyên (mặc định `0`) và chuỗi (mặc định `''`) từ JSON.
   - `class WordContext`: lưu `songId`, `songTitle`, `lineIndex`, `line`, `lineVi`, và mốc thời gian `startMs`..`endMs` để nghe lại đúng đoạn nhạc. Getter `key = '$songId#$lineIndex'` dùng để nhận diện câu hát trùng.
   - `class SavedWord`: lưu 1 flashcard bất biến gồm `id` (= từ gốc `lemma`), thông tin nghĩa, danh sách `contexts`, lịch `sm2`, bộ đếm `reviewCount`/`lapses`, mốc `createdAt`/`updatedAt`, cờ xóa mềm `isDeleted`. Hỗ trợ `fromJson()`, `toJson()`, `copyWith()`, và `songIds` (dùng lọc theo bài hát).
   - `SavedWord.mergeJson(current, incoming)`: gộp 2 phiên bản của cùng 1 thẻ từ 2 máy.
-    - Nếu 1 bên xóa mềm, 1 bên chưa → bản có `updatedAt` mới hơn thắng trọn vẹn.
-    - Nếu cùng sống/cùng xóa → giữ lịch SM-2 của bản có `reviewCount` lớn hơn (bằng nhau thì lấy bản mới hơn) để không mất công ôn, đồng thời nối danh sách câu hát bằng `_joinContexts()` không trùng.
-  - `_joinContexts()`, `_compareHistory()`, `_compareUpdated()`: các hàm phụ đảm bảo phép gộp có tính **giao hoán** và **lũy đẳng** (gộp theo thứ tự nào hay gộp nhiều lần đều ra 1 kết quả thống nhất trên mọi máy).
+    - Nếu 1 bên xóa mềm, 1 bên chưa → gọi `_pickNewer()` chọn bản có `updatedAt` mới hơn thắng trọn vẹn.
+    - Nếu cùng sống/cùng xóa → gọi `_pickMoreReviewed()` giữ lịch SM-2 của bản có `reviewCount` lớn hơn (bằng nhau thì gọi `_pickNewer()`), đồng thời nối danh sách câu hát bằng `_joinContexts()` không trùng.
+  - `_pickMoreReviewed()`, `_pickNewer()`, `_contentText()`, `_joinContexts()`: các hàm phụ đảm bảo phép gộp có tính **giao hoán** và **lũy đẳng** (gộp theo thứ tự nào hay gộp nhiều lần đều ra 1 kết quả thống nhất trên mọi máy).
 
 ### 3.4. [vocabulary_repository.dart](src/lib/features/vocabulary/data/vocabulary_repository.dart)
 - **Ý nghĩa file:** Tầng kho dữ liệu trung tâm của mảng từ vựng. Mọi màn hình đều gọi qua file này để đọc/ghi, đảm bảo tách biệt giữa các tài khoản (`words_{uid}`), hoạt động offline-first và báo sự kiện sang mô-đun Tiến độ (M4).
 - **Thành phần & tác dụng chính:**
   - `enum SaveWordOutcome`: 4 kết quả khi lưu (`created`, `contextAdded`, `alreadySaved`, `restored`) để UI hiện đúng thông báo.
-  - `_box` & `_syncs`: tạo box riêng `words_$uid` cho từng user; nếu là tài khoản `guest` thì không xếp hàng đồng bộ cloud.
+  - `_box` & `_isGuest`: tạo box riêng `words_$uid` cho từng user; nếu là tài khoản `guest` thì không xếp hàng đồng bộ cloud.
   - Nhóm hàm đọc: `watch()` (stream báo khi box đổi để UI tự vẽ lại), `words()` (tất cả thẻ chưa xóa, mới nhất đứng trước), `due()` (các thẻ đã đến hạn ôn, quá hạn lâu nhất đứng trước), `byId(id)` (tìm kể cả thẻ đã xóa mềm), `isSaved(lemma)`.
-  - `_write(w)`: cổng ghi duy nhất — ghi vào Hive trước rồi (nếu không phải khách) gọi `_sync.enqueue('users/$uid/words/${w.id}', ...)`.
-  - `save(...)`: xử lý 3 nhánh nghiệp vụ: (1) chưa có hoặc đã xóa mềm → tạo mới/khôi phục với lịch ôn ngay; (2) đã có cả từ lẫn đúng câu hát → thoát sớm không làm gì; (3) đã có từ nhưng gặp ở câu hát mới → nối thêm `WordContext`, giữ nguyên lịch SM-2. Sau đó phát sự kiện `LearningEvent` với `id: 'word:$id'` để mỗi từ chỉ thưởng XP đúng 1 lần.
+  - `_write(word)` & `_emitWordSaved(id, context)`: cổng ghi duy nhất — ghi vào Hive trước rồi (nếu `!_isGuest`) gọi `_sync.enqueue('users/$uid/words/${word.id}', ...)`; sau đó phát sự kiện `word:$id` sang M4 để thưởng XP 1 lần/từ.
+  - `save(...)`: tách gọn 2 nhánh: (1) thẻ đang sống → nếu trùng câu hát trả `alreadySaved`, nếu câu hát mới thì nối thêm `WordContext`, giữ nguyên lịch SM-2 (`contextAdded`); (2) chưa có hoặc từng xóa mềm → tạo thẻ mới với hạn ôn ngay bây giờ (`created` / `restored`).
   - `review(id, grade)`: gọi `Sm2.review()` tính lịch mới, tăng `reviewCount` (và `lapses` nếu bấm Quên), ghi qua `_write()`, phát sự kiện XP gắn theo ngày `dayKey(now)` để mỗi từ chỉ thưởng XP ôn 1 lần/ngày.
   - `delete(id)`: xóa mềm (`isDeleted: true`) qua `_write()` để việc xóa được đồng bộ.
   - `pull()`: gọi `_sync.pull('users/$uid/words', _box)` kéo từ mới từ cloud về và tự gộp.
@@ -149,26 +150,26 @@ flowchart LR
   - `showWordLookup(...)`: hàm tiện ích mở `showModalBottomSheet` chứa `WordLookupSheet`.
   - `_translateWord(text)`: gọi dịch vụ dịch máy (ML Kit) khi từ không có trong từ điển offline; lần đầu tự kiểm tra và tải gói ngôn ngữ Anh–Việt.
   - `_save(result)`: chọn nghĩa theo thứ tự ưu tiên **từ điển offline → dịch máy → người học tự nhập**, đóng gói ngữ cảnh bằng `_currentContext()`, gọi `VocabularyRepository.save()` và hiện thông báo qua `_outcomeMessage()`.
-  - Các hàm dựng UI: `build()` (theo dõi `dictionaryProvider` và đẩy đệm theo chiều cao bàn phím), `_content()`, `_header()` (hiện từ gốc, dạng trong bài và nút loa TTS), `_dictionaryMeaning()`, `_missingMeaning()`, `_lyricLine()`, `_saveButton()` (tự đổi nhãn thành "Đã lưu · thêm ngữ cảnh câu này" hoặc khóa nút nếu không còn gì để thêm).
+  - Các hàm dựng UI: `build()` (theo dõi `dictionaryProvider` và cộng `keyboardHeight` để không che ô nhập), `_content()`, `_header()` (hiện từ gốc, dạng trong bài và nút loa TTS), `_dictionaryMeaning()`, `_missingMeaning()`, `_lyricLine()`, `_saveButton()` (tự đổi nhãn sang "Đã lưu · thêm ngữ cảnh câu này" hoặc khóa nút `isLocked` nếu không còn gì để thêm).
 
 ### 3.6. [vocabulary_screen.dart](src/lib/features/vocabulary/presentation/vocabulary_screen.dart)
 - **Ý nghĩa file:** Tab "Từ vựng" hiển thị toàn bộ flashcard đã lưu, cho phép tìm kiếm, lọc theo bài hát, nghe phát âm, nghe lại câu hát, xóa từ và bắt đầu ôn tập.
 - **Thành phần & tác dụng chính:**
   - `filterWords(words, query, songId)`: hàm thuần lọc danh sách theo từ tiếng Anh / nghĩa tiếng Việt và theo bài hát.
-  - `playWordContext(ref, c)`: hàm dùng chung (cả `ReviewScreen` dùng) mở bài hát trong trình phát của M1 và phát đúng đoạn `startMs..endMs` chứa từ.
+  - `playWordContext(ref, lyric)`: hàm dùng chung (cả `ReviewScreen` dùng) mở bài hát trong trình phát của M1 và phát đúng đoạn `startMs..endMs` chứa từ.
   - `VocabularyScreen`: theo dõi `savedWordsProvider` và `dueWordsProvider`; có ô tìm kiếm, dropdown `_songFilter()` (chỉ liệt kê bài có chứa từ đã lưu), dòng đếm thống kê và nút nổi `_reviewButton()` ("Ôn X từ").
-  - `_WordTile`: một thẻ từ trong danh sách, bọc trong `Dismissible` để vuốt trái xóa (có hộp thoại `_confirmDelete()`), nút loa phát âm, `_title()` (từ + IPA), `_subtitle()` (nghĩa + ngày ôn + số câu hát), chạm vào gọi `_openDetail()`.
+  - `_WordTile`: một thẻ từ trong danh sách, bọc trong `Dismissible` để vuốt trái xóa (`_deleteBackground()`, `_confirmDelete()`, `_deleteWord()`), nút loa phát âm, `_title()` (từ + IPA), `_subtitle()` (nghĩa + ngày ôn + số câu hát), chạm vào gọi `_openDetail()`.
   - `_WordDetail`: bottom sheet chi tiết hiển thị đầy đủ nghĩa, ví dụ, thông số SM-2 (`EF`, khoảng cách ngày, số lần ôn), danh sách câu hát kèm nút phát đoạn nhạc (`_lyricTile()`) và nút xóa.
 
 ### 3.7. [review_screen.dart](src/lib/features/vocabulary/presentation/review_screen.dart)
 - **Ý nghĩa file:** Màn hình ôn tập flashcard theo thuật toán SM-2 với hiệu ứng lật thẻ 3D.
 - **Thành phần & tác dụng chính:**
-  - `initState()`: chụp 1 lần danh sách thẻ đến hạn từ `due()` vào `_queue` để việc ôn xong 1 thẻ không làm danh sách nhảy chỉ số giữa phiên.
+  - `initState()` & `_loadQueue()`: chụp 1 lần danh sách thẻ đến hạn từ `due()` vào `_queue` để việc ôn xong 1 thẻ không làm danh sách nhảy chỉ số giữa phiên.
   - `_grade(grade)`: khóa nút (`_busy = true`), gọi `VocabularyRepository.review()`, ghi nhận vào `_results`, tăng `_index` sang thẻ tiếp theo và úp thẻ lại.
   - `_body(queue)`: điều phối 4 trạng thái (đang tải / không có thẻ cần ôn / đã ôn hết hiện `_Summary` / đang ôn hiện `_reviewing`).
   - `_listenButtons()`: nút nghe phát âm TTS và nút "Nghe đoạn nhạc" của câu hát lưu gần nhất.
-  - `_gradeButtons(word)`: vẽ 4 nút Quên / Khó / Nhớ / Dễ, trên mỗi nút gọi chạy thử `Sm2.review()` (không lưu) để hiện sẵn số ngày ôn lại (`1 ngày`, `6 ngày`, `15 ngày`...).
-  - `_FlipCard`: hiệu ứng lật thẻ 3D quanh trục Y dùng `TweenAnimationBuilder` và `Matrix4`; qua mốc 90 độ (`progress >= 0.5`) thì đổi sang mặt sau và xoay bù 180 độ để chữ không bị ngược gương.
+  - `_gradeButtons(word)`, `_gradeButton(word, grade)`, `_gradeColor(grade)`: vẽ 4 nút Quên / Khó / Nhớ / Dễ, trên mỗi nút gọi chạy thử `Sm2.review()` (không lưu) để hiện sẵn số ngày ôn lại (`1 ngày`, `6 ngày`, `15 ngày`...).
+  - `_FlipCard` & `_rotatedCard()`: hiệu ứng lật thẻ 3D quanh trục Y dùng `TweenAnimationBuilder` và `Matrix4`; qua mốc 90 độ (`progress >= 0.5`) thì đổi sang mặt sau và dùng `fixMirror` xoay bù 180 độ để chữ không bị ngược gương.
   - `_CardFront`, `_CardBack`, `_Summary`: giao diện mặt trước (từ + câu hát), mặt sau (nghĩa + phiên âm + ví dụ + dịch câu hát) và màn tổng kết số từ nhớ.
 
 ---
