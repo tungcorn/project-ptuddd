@@ -9,9 +9,16 @@ import '../domain/saved_word.dart';
 import '../domain/sm2.dart';
 import 'vocabulary_screen.dart';
 
-// MÀN HÌNH ÔN FLASHCARD
-// Luồng: lấy các thẻ đến hạn → xem mặt trước → lật thẻ → bấm mức nhớ
-//        → _grade() → VocabularyRepository.review() → sang thẻ kế tiếp.
+// ============================================================================
+// MÀN HÌNH ÔN TẬP FLASHCARD THEO THUẬT TOÁN SM-2 (ReviewScreen)
+// ============================================================================
+// Luồng một phiên ôn tập:
+//   1) `initState()` lấy một bản chụp (snapshot) các thẻ đến hạn từ `VocabularyRepository.due()`.
+//   2) Hiện mặt trước (`_CardFront`: từ tiếng Anh + câu hát), kèm nút phát âm / nghe đoạn nhạc.
+//   3) Người học chạm thẻ hoặc bấm "Xem nghĩa" -> hiệu ứng lật 3D (`_FlipCard`) sang mặt sau (`_CardBack`).
+//   4) Hiện 4 nút Quên / Khó / Nhớ / Dễ kèm số ngày ôn lại tính thử bằng `Sm2.review()`.
+//   5) Bấm 1 nút -> `_grade()` gọi `VocabularyRepository.review()`, cập nhật lịch SM-2 & chuyển thẻ kế.
+//   6) Hết hàng đợi -> hiện màn tổng kết (`_Summary`).
 
 class ReviewScreen extends ConsumerStatefulWidget {
   const ReviewScreen({super.key});
@@ -21,29 +28,34 @@ class ReviewScreen extends ConsumerStatefulWidget {
 }
 
 class _ReviewScreenState extends ConsumerState<ReviewScreen> {
-  List<SavedWord>? _queue; // null = đang tải
-  int _index = 0; // đang ở thẻ thứ mấy
-  bool _flipped = false; // đã lật sang mặt nghĩa chưa
-  bool _busy = false; // đang lưu, khóa bốn nút mức nhớ
-  final _results = <ReviewGrade>[];
+  List<SavedWord>? _queue; // Danh sách thẻ của phiên hiện tại (`null` = đang tải từ Hive)
+  int _index = 0; // Chỉ số thẻ đang ôn (0 .. _queue.length - 1)
+  bool _flipped = false; // `false` = đang xem mặt trước, `true` = đã lật sang mặt nghĩa
+  bool _busy = false; // `true` khi đang ghi kết quả ôn -> khóa 4 nút tránh bấm đúp
+  final _results = <ReviewGrade>[]; // Ghi lại các mức điểm đã bấm để tổng kết cuối phiên
 
+  /// Tải danh sách thẻ đến hạn đúng 1 lần lúc mở màn hình.
+  /// Lý do không dùng `ref.watch(dueWordsProvider)`: nếu watch trực tiếp, mỗi khi
+  /// ôn xong 1 thẻ thì thẻ đó lập tức biến mất khỏi `dueWordsProvider` làm danh sách
+  /// bị co lại và nhảy chỉ số `_index` sai lệch giữa phiên.
   @override
   void initState() {
     super.initState();
-    // Lấy danh sách một lần rồi giữ cố định, để thẻ vừa ôn xong không làm
-    // danh sách thay đổi giữa phiên.
     ref.read(vocabularyRepositoryProvider).due().then((list) {
       if (mounted) setState(() => _queue = list);
     });
   }
 
-  /// Người học bấm Quên / Khó / Nhớ / Dễ.
+  /// Xử lý khi người học chọn mức nhớ (Quên / Khó / Nhớ / Dễ) cho thẻ hiện tại.
   Future<void> _grade(ReviewGrade grade) async {
     final word = _queue![_index];
     setState(() => _busy = true);
     try {
+      // Tính lại lịch SM-2, lưu vào Hive, xếp hàng đồng bộ và phát sự kiện XP.
       await ref.read(vocabularyRepositoryProvider).review(word.id, grade);
+      // Lưu kết quả vào danh sách thống kê cuối phiên.
       _results.add(grade);
+      // Chuyển sang thẻ tiếp theo và úp thẻ lại về mặt trước.
       setState(() {
         _index++;
         _flipped = false;
@@ -51,15 +63,18 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     } catch (e) {
       showMessage('Không lưu được kết quả ôn: $e');
     } finally {
+      // Luôn mở khóa nút sau khi thao tác kết thúc.
       if (mounted) setState(() => _busy = false);
     }
   }
 
   // ----------------------------------------------------------- Giao diện
 
+  /// Dựng khung màn hình với tiêu đề hiển thị tiến độ (vd: "Ôn tập 2/5").
   @override
   Widget build(BuildContext context) {
     final queue = _queue;
+    // Đang trong quá trình ôn nếu đã tải xong và chưa đi hết danh sách.
     final reviewing = queue != null && _index < queue.length;
     return Scaffold(
       appBar: AppBar(
@@ -71,7 +86,11 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     );
   }
 
-  /// Bốn trạng thái: đang tải, không có thẻ, đã ôn hết, đang ôn.
+  /// Điều phối 4 trạng thái của phiên ôn:
+  /// 1) `queue == null` -> đang tải.
+  /// 2) `queue.isEmpty` -> không có thẻ nào đến hạn hôm nay.
+  /// 3) `_index >= queue.length` -> đã ôn hết hàng đợi -> hiện màn tổng kết.
+  /// 4) Còn thẻ -> hiện thẻ hiện tại để ôn.
   Widget _body(List<SavedWord>? queue) {
     if (queue == null) return const LoadingView();
     if (queue.isEmpty) {
@@ -85,13 +104,16 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     return _reviewing(queue[_index], queue.length);
   }
 
+  /// Giao diện chính khi đang ôn một thẻ [word] trong tổng số [total] thẻ.
   Widget _reviewing(SavedWord word, int total) {
-    // Hiện câu hát được lưu gần nhất.
+    // Lấy câu hát được lưu gần nhất (`last`) làm ngữ cảnh gợi nhớ trên thẻ.
     final lyric = word.contexts.isEmpty ? null : word.contexts.last;
     return SafeArea(
       child: Column(
         children: [
+          // Thanh tiến độ ở sát trên cùng: tỉ lệ số thẻ đã hoàn thành / tổng số thẻ.
           LinearProgressIndicator(value: _index / total),
+          // Vùng giữa: thẻ flashcard, chạm vào bất kỳ đâu trên thẻ để lật qua lại.
           Expanded(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -106,10 +128,12 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
               ),
             ),
           ),
+          // Hàng nút nghe: đọc phát âm TTS và phát lại đúng đoạn nhạc chứa từ.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: _listenButtons(word, lyric),
           ),
+          // Khu vực đáy: chưa lật thì hiện nút "Xem nghĩa"; lật rồi thì hiện 4 nút chấm mức nhớ.
           Padding(
             padding: const EdgeInsets.all(12),
             child: _flipped ? _gradeButtons(word) : _showAnswerButton(),
@@ -119,6 +143,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
     );
   }
 
+  /// Cặp nút nghe phát âm (TTS) và nghe đoạn nhạc chứa câu hát (nếu thẻ có ngữ cảnh).
   Widget _listenButtons(SavedWord word, WordContext? lyric) => Wrap(
         alignment: WrapAlignment.center,
         spacing: 8,
@@ -137,6 +162,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
         ],
       );
 
+  /// Nút lật thẻ hiển thị khi người học đang ở mặt trước.
   Widget _showAnswerButton() => SizedBox(
         width: double.infinity,
         child: FilledButton(
@@ -146,18 +172,21 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
         ),
       );
 
-  /// Bốn nút mức nhớ, mỗi nút ghi sẵn số ngày sẽ ôn lại.
+  /// Hàng 4 nút đánh giá trí nhớ (Quên / Khó / Nhớ / Dễ).
+  /// Trên mỗi nút hiện sẵn số ngày sẽ hẹn ôn lại nếu chọn mức đó, giúp người học
+  /// thấy ngay tác động của thuật toán SM-2 trước khi bấm.
   Widget _gradeButtons(SavedWord word) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final now = DateTime.now();
 
-    // Tính thử bằng chính hàm SM-2, chưa lưu gì.
+    // Chạy thử (dry-run) đúng hàm `Sm2.review` để tính số ngày xem trước, KHÔNG lưu gì.
     String previewDays(ReviewGrade grade) {
       final days = Sm2.review(word.sm2, grade.quality, now).intervalDays;
       return days <= 1 ? '1 ngày' : '$days ngày';
     }
 
+    // Chọn màu nền phân biệt rõ 4 mức độ từ đỏ (Quên) tới xanh chủ đạo (Dễ).
     Color background(ReviewGrade grade) => switch (grade) {
           ReviewGrade.forgot => colors.errorContainer,
           ReviewGrade.hard => colors.tertiaryContainer,
@@ -176,6 +205,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
                 padding: const EdgeInsets.symmetric(vertical: 10),
                 backgroundColor: background(grade),
               ),
+              // Khóa nút khi `_busy == true` để tránh ghi trùng 2 lần cho cùng 1 thẻ.
               onPressed: _busy ? null : () => _grade(grade),
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Text(grade.label,
@@ -189,7 +219,9 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
   }
 }
 
-/// Hiệu ứng lật thẻ: xoay từ 0 đến 180 độ, tới 90 độ thì đổi sang mặt sau.
+/// Widget tạo hiệu ứng lật thẻ 3D quanh trục dọc Y trong 350ms:
+/// - `progress` chạy từ `0.0` (0 độ, mặt trước) đến `1.0` (180 độ, mặt sau).
+/// - Khi đi qua mốc `0.5` (90 độ, thẻ đang nghiêng cạnh), nội dung đổi từ [front] sang [back].
 class _FlipCard extends StatelessWidget {
   const _FlipCard({
     required this.flipped,
@@ -205,21 +237,26 @@ class _FlipCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return TweenAnimationBuilder<double>(
+      // Nội suy giá trị `progress` mượt mà về 1 khi lật và về 0 khi úp.
       tween: Tween(begin: 0, end: flipped ? 1 : 0),
       duration: const Duration(milliseconds: 350),
       builder: (context, progress, _) {
+        // Quá nửa vòng xoay (90 độ) thì chuyển sang vẽ mặt sau.
         final showBack = progress >= 0.5;
         return Transform(
           alignment: Alignment.center,
+          // Ma trận 4x4: đặt phần tử phối cảnh (3,2) = 0.001 tạo chiều sâu 3D rồi xoay trục Y.
           transform: Matrix4.identity()
-            ..setEntry(3, 2, 0.001) // tạo cảm giác chiều sâu
+            ..setEntry(3, 2, 0.001)
             ..rotateY(progress * math.pi),
           child: Transform(
-            // Mặt sau phải xoay ngược lại để chữ không bị soi gương.
+            // Khi đã xoay quá 90 độ, thẻ bị nhìn từ phía sau nên chữ sẽ bị lật ngược (soi gương).
+            // Xoay bù thêm 180 độ (`math.pi`) riêng cho mặt sau để chữ đọc xuôi bình thường.
             alignment: Alignment.center,
             transform:
                 showBack ? Matrix4.rotationY(math.pi) : Matrix4.identity(),
             child: Card(
+              // Đổi nhẹ tông màu giữa mặt trước và mặt sau cho dễ nhận biết.
               color:
                   showBack ? colors.secondaryContainer : colors.primaryContainer,
               child: SizedBox.expand(
@@ -236,7 +273,7 @@ class _FlipCard extends StatelessWidget {
   }
 }
 
-/// Mặt trước: từ tiếng Anh và câu hát.
+/// Nội dung mặt trước của flashcard: từ tiếng Anh cỡ lớn + câu hát gợi nhớ ngữ cảnh.
 class _CardFront extends StatelessWidget {
   const _CardFront({required this.word, required this.lyric});
 
@@ -264,7 +301,8 @@ class _CardFront extends StatelessWidget {
   }
 }
 
-/// Mặt sau: nghĩa, phiên âm, ví dụ và bản dịch câu hát.
+/// Nội dung mặt sau của flashcard: nghĩa tiếng Việt, phiên âm, từ loại,
+/// câu ví dụ và bản dịch câu hát để kiểm tra trí nhớ.
 class _CardBack extends StatelessWidget {
   const _CardBack({required this.word, required this.lyric});
 
@@ -297,7 +335,7 @@ class _CardBack extends StatelessWidget {
   }
 }
 
-/// Màn tổng kết sau khi ôn hết thẻ.
+/// Màn hình tổng kết sau khi ôn xong toàn bộ thẻ trong phiên.
 class _Summary extends StatelessWidget {
   const _Summary({required this.results});
 
@@ -305,6 +343,7 @@ class _Summary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Đếm số thẻ người học trả lời mức Khó / Nhớ / Dễ (`isCorrect == true`, tức q >= 3).
     final correct = results.where((g) => g.isCorrect).length;
     return EmptyState(
       icon: Icons.celebration,

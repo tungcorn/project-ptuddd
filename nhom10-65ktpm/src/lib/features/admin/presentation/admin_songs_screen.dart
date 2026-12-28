@@ -7,8 +7,15 @@ import '../../../core/router.dart';
 import '../../../core/ui/widgets.dart';
 import '../../songs/domain/song.dart';
 
-// DANH SÁCH BÀI HÁT CHO ADMIN
-// Hiện mọi bài, kể cả bài đang ẩn: tìm kiếm, ẩn/hiện, thêm và sửa.
+// ============================================================================
+// MÀN HÌNH QUẢN LÝ DANH SÁCH BÀI HÁT CHO QUẢN TRỊ VIÊN (AdminSongsScreen)
+// ============================================================================
+// - Chỉ tài khoản có quyền `user.isAdmin == true` mới vào được; người học
+//   thường nếu mở trực tiếp sẽ bị chặn bằng màn hình khóa.
+// - Khác với thư viện của người học: màn này đọc `allSongsProvider` nên hiện
+//   TOÀN BỘ bài hát kể cả bài đang ẩn (`hidden == true`).
+// - Chức năng: tìm kiếm nhanh, bật/tắt ẩn bài hát (không xóa mất dữ liệu),
+//   bấm vào bài để mở form sửa (`SongEditorScreen`), bấm FAB để thêm bài mới.
 
 class AdminSongsScreen extends ConsumerStatefulWidget {
   const AdminSongsScreen({super.key});
@@ -18,9 +25,11 @@ class AdminSongsScreen extends ConsumerStatefulWidget {
 }
 
 class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
-  String _query = '';
-  final Set<String> _busy = {}; // id các bài đang lưu trạng thái ẩn/hiện
+  String _query = ''; // Từ khóa admin đang gõ trong ô tìm kiếm
+  final Set<String> _busy = {}; // Tập id các bài đang lưu trạng thái ẩn/hiện (để hiện vòng xoay riêng từng dòng)
 
+  /// Kiểm tra bài hát [s] có khớp với từ khóa `_query` không
+  /// (so theo tên bài, ca sĩ, đúng trình độ CEFR, hoặc từ khóa của bài).
   bool _matches(Song s) {
     final q = _query.trim().toLowerCase();
     if (q.isEmpty) return true;
@@ -30,8 +39,11 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
         s.keywords.any((k) => k.toLowerCase().contains(q));
   }
 
-  /// Ẩn hoặc hiện bài: chỉ đổi cờ `hidden`, không xóa dữ liệu.
+  /// Đảo trạng thái ẩn/hiện của [song] và lưu xuống `SongRepository`.
+  /// Thiết kế ẩn mềm (đổi cờ `hidden`) thay vì xóa cứng để không làm hỏng
+  /// ngữ cảnh câu hát/lịch sử học của người học đã từng lưu từ ở bài này.
   Future<void> _toggleHidden(Song song) async {
+    // Đánh dấu riêng dòng này đang xử lý để hiện CircularProgressIndicator thay cho nút mắt.
     setState(() => _busy.add(song.id));
     try {
       await ref.read(songRepositoryProvider).save(song.copyWith(hidden: !song.hidden));
@@ -45,14 +57,16 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
 
   // ----------------------------------------------------------- Giao diện
 
+  /// Kiểm tra quyền admin trước, sau đó mới hiển thị danh sách bài hát và nút thêm mới.
   @override
   Widget build(BuildContext context) {
     final appBar = AppBar(title: const Text('Quản lý bài hát'));
 
-    // Chưa biết ai đang đăng nhập → chờ. Không phải admin → chặn.
+    // Lớp bảo vệ 1: trạng thái đăng nhập chưa nạp xong -> hiện màn hình chờ.
     if (ref.watch(authStateProvider) is AsyncLoading) {
       return Scaffold(appBar: appBar, body: const LoadingView());
     }
+    // Lớp bảo vệ 2: chưa đăng nhập hoặc không phải admin -> chặn truy cập.
     final user = ref.watch(currentUserProvider);
     if (user == null || !user.isAdmin) {
       return Scaffold(
@@ -64,9 +78,11 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
       );
     }
 
+    // Theo dõi toàn bộ danh sách bài hát (bao gồm bài ẩn).
     final songs = ref.watch(allSongsProvider);
     return Scaffold(
       appBar: appBar,
+      // Nút nổi mở màn thêm bài mới (`editSong(null)` tương ứng `songId == null`).
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => context.push(Routes.editSong(null)),
         icon: const Icon(Icons.add),
@@ -78,6 +94,7 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
           Expanded(
             child: songs.when(
               loading: () => const LoadingView(),
+              // Nếu tải lỗi, nút "Thử lại" gọi `ref.invalidate` để ép provider tải lại.
               error: (e, _) => ErrorView(error: e, onRetry: () => ref.invalidate(allSongsProvider)),
               data: _songList,
             ),
@@ -87,6 +104,7 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
     );
   }
 
+  /// Ô nhập từ khóa lọc nhanh danh sách bài hát.
   Widget _searchField() => Padding(
     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
     child: TextField(
@@ -98,6 +116,7 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
     ),
   );
 
+  /// Danh sách bài hát sau khi áp dụng bộ lọc `_matches`, kèm dòng thống kê tổng ở đầu.
   Widget _songList(List<Song> all) {
     final shown = all.where(_matches).toList();
     final hiddenCount = all.where((s) => s.hidden).length;
@@ -108,8 +127,10 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
       );
     }
     return ListView.builder(
+      // Chừa khoảng trống đáy 88px để bài cuối không bị nút nổi "Thêm bài hát" che mất.
       padding: const EdgeInsets.only(bottom: 88),
-      itemCount: shown.length + 1, // thêm 1 vì dòng đầu là dòng thống kê
+      // `shown.length + 1`: phần tử i = 0 là dòng thống kê, i >= 1 là bài hát thứ `i - 1`.
+      itemCount: shown.length + 1,
       itemBuilder: (context, i) {
         if (i > 0) return _songTile(shown[i - 1]);
         return Padding(
@@ -123,8 +144,11 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
     );
   }
 
+  /// Một dòng bài hát trong danh sách quản trị: ảnh bìa (làm mờ nếu đang ẩn),
+  /// tên bài, huy hiệu trình độ + nhãn "Đang ẩn", ca sĩ và nút mắt để ẩn/hiện nhanh.
   Widget _songTile(Song s) => ListTile(
     key: ValueKey('admin_song_${s.id}'),
+    // Giảm độ đậm ảnh bìa xuống 40% khi bài đang ẩn để admin nhìn lướt phân biệt ngay.
     leading: Opacity(
       opacity: s.hidden ? 0.4 : 1,
       child: SongCover(song: s, size: 48, radius: 8),
@@ -140,6 +164,7 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
         ),
       ],
     ),
+    // Nếu bài này đang gọi `_toggleHidden` -> hiện vòng xoay; ngược lại -> hiện nút mắt.
     trailing: _busy.contains(s.id)
         ? const SizedBox.square(
             dimension: 24,
@@ -151,9 +176,11 @@ class _AdminSongsScreenState extends ConsumerState<AdminSongsScreen> {
             icon: Icon(s.hidden ? Icons.visibility_off_outlined : Icons.visibility_outlined),
             onPressed: () => _toggleHidden(s),
           ),
+    // Chạm vào dòng bài hát -> mở màn biên tập để sửa chi tiết bài `s.id`.
     onTap: () => context.push(Routes.editSong(s.id)),
   );
 
+  /// Nhãn màu đỏ nhỏ "Đang ẩn" hiển thị cạnh trình độ CEFR của bài bị ẩn.
   Widget _hiddenBadge() {
     final colors = Theme.of(context).colorScheme;
     return Container(

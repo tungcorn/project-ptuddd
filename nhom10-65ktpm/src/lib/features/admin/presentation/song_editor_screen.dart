@@ -12,16 +12,28 @@ import '../data/admin_media_store.dart';
 import '../domain/song_editor_logic.dart';
 import 'lyrics_sync_preview_screen.dart';
 
-// FORM THÊM / SỬA BÀI HÁT CHO ADMIN
-// Luồng: _load() (khi sửa) → admin nhập → _openPreview() căn thời gian lời
-//        → _save() kiểm tra, chép tệp, lưu vào SongRepository.
-// Quy tắc kiểm tra nằm ở song_editor_logic.dart. File này dài vì có nhiều ô
-// nhập; phần xử lý nằm ở nửa đầu, nửa sau chỉ là giao diện.
+// ============================================================================
+// MÀN HÌNH FORM THÊM / SỬA BÀI HÁT CHO QUẢN TRỊ VIÊN (SongEditorScreen)
+// ============================================================================
+// Dùng chung cho cả 2 chế độ:
+//   - Thêm bài mới : `songId == null`
+//   - Sửa bài cũ   : `songId != null` -> gọi `_load()` đọc bài cũ điền lên form.
+//
+// Luồng làm việc tổng quát:
+//   1) `_load()` (nếu sửa) -> `_fillForm()` điền dữ liệu cũ vào các controller.
+//   2) Admin nhập thông tin, chọn tệp nhạc/ảnh/LRC (`_pickAudio`, `_pickCover`, `_pickLrc`).
+//      Mỗi khi ô lời LRC đổi, `_syncTranslations()` tự động thêm/bớt số ô dịch tương ứng.
+//   3) Bấm "Kiểm tra lời đồng bộ" -> `_openPreview()` mở `LyricsSyncPreviewScreen`
+//      nghe thử và nhận lại LRC đã căn mốc + thời lượng bài hát.
+//   4) Bấm "Lưu" -> `_save()` kiểm tra hợp lệ (`validateDraft`), tạo id nếu mới,
+//      lưu tệp lâu dài qua `AdminMediaStore`, rồi gọi `SongRepository.save()`.
+//
+// Bố cục file: nửa trên là logic/trạng thái, nửa dưới là các hàm dựng từng khối UI.
 
 class SongEditorScreen extends ConsumerStatefulWidget {
   const SongEditorScreen({super.key, this.songId});
 
-  /// null = thêm bài mới.
+  /// Mã bài hát cần sửa; nếu bằng `null` thì form mở ở chế độ "Thêm bài hát mới".
   final String? songId;
 
   @override
@@ -29,8 +41,10 @@ class SongEditorScreen extends ConsumerStatefulWidget {
 }
 
 class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
-  // Nội dung các ô nhập
+  // Khóa điều khiển Form để gọi `_formKey.currentState?.validate()` kiểm tra tất cả ô nhập.
   final _formKey = GlobalKey<FormState>();
+
+  // Các controller giữ nội dung văn bản của từng ô nhập liệu.
   final _title = TextEditingController();
   final _artist = TextEditingController();
   final _license = TextEditingController();
@@ -39,26 +53,32 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
   final _cover = TextEditingController();
   final _lrc = TextEditingController();
 
-  /// Mỗi dòng lời có đúng một ô dịch, cùng thứ tự với [_lines].
+  /// Danh sách controller ô dịch tiếng Việt: luôn duy trì độ dài bằng đúng `_lines.length`
+  /// (phần tử thứ `i` là bản dịch của dòng lời `_lines[i]`).
   final List<TextEditingController> _translations = [];
-  List<LrcLine> _lines = const [];
+  List<LrcLine> _lines = const []; // Các dòng lời hợp lệ vừa parse từ `_lrc.text`
 
+  // Các lựa chọn dạng chip / dropdown / công tắc.
   String _level = cefrLevels.first;
   final Set<String> _topics = {};
   String _genre = genreLabels.keys.first;
   bool _hidden = false;
 
-  Song? _base; // bài gốc khi đang sửa, null khi thêm mới
-  bool _loading = false;
-  String? _loadError;
-  bool _saving = false;
-  Duration _detectedDuration = Duration.zero; // độ dài đo được khi nghe thử
+  Song? _base; // Lưu bản gốc bài hát khi đang sửa (`null` nếu đang thêm bài mới)
+  bool _loading = false; // true khi đang nạp bài hát cũ từ kho
+  String? _loadError; // Chuỗi lỗi nếu nạp bài cũ thất bại
+  bool _saving = false; // true khi đang chép tệp và lưu -> khóa nút chống bấm đúp
+  Duration _detectedDuration = Duration.zero; // Độ dài bài đo được ở màn nghe thử
 
+  /// Tiện ích kiểm tra form đang ở chế độ thêm mới (`true`) hay sửa bài cũ (`false`).
   bool get _isNew => widget.songId == null;
 
+  /// Gắn listener theo dõi ô lời LRC; nếu đang sửa bài cũ thì bắt đầu tải dữ liệu bài đó.
   @override
   void initState() {
     super.initState();
+    // Mỗi khi văn bản LRC thay đổi (do gõ, dán, nhập file hay nhận từ màn preview),
+    // `_syncTranslations` lập tức đồng bộ lại số lượng ô bản dịch.
     _lrc.addListener(_syncTranslations);
     if (!_isNew) {
       _loading = true;
@@ -68,7 +88,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
 
   // -------------------------------------------------------- Mở và đóng form
 
-  /// Đọc bài cần sửa và điền vào form.
+  /// Tải thông tin bài hát cũ theo `widget.songId` cùng nội dung lời LRC để điền lên form.
   Future<void> _load() async {
     try {
       final repo = ref.read(songRepositoryProvider);
@@ -76,9 +96,10 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
       if (song == null) throw StateError('Không tìm thấy bài hát "${widget.songId}"');
       var lrc = '';
       try {
+        // Đọc nguồn lời LRC (từ `lrcText` đã lưu hoặc đọc file asset `.lrc` ban đầu).
         lrc = await repo.lrcSource(song);
       } catch (_) {
-        // Không tải được lời (ví dụ mất mạng): admin có thể dán lại.
+        // Nếu tải lời gặp lỗi (ví dụ mất mạng với bài cũ), vẫn cho mở form để admin dán lại lời.
       }
       if (!mounted) return;
       _fillForm(song, lrc);
@@ -93,6 +114,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     }
   }
 
+  /// Điền toàn bộ dữ liệu từ bài gốc [song] và văn bản [lrc] vào các ô nhập trên form.
   void _fillForm(Song song, String lrc) {
     _base = song;
     _title.text = song.title;
@@ -107,7 +129,8 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
       ..addAll(song.topics);
     _genre = song.genre;
     _hidden = song.hidden;
-    // Gán lời trước: _syncTranslations chạy ngay và tạo đủ ô dịch.
+    // Quan trọng: gán `_lrc.text` TRƯỚC khi điền bản dịch, vì thao tác này kích hoạt
+    // ngay `_syncTranslations()` tạo ra đủ `_lines.length` ô `_translations`.
     _lrc.text = lrc;
     final tr = resizeTranslations(song.translations, _lines.length);
     for (var i = 0; i < tr.length; i++) {
@@ -115,7 +138,9 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     }
   }
 
-  /// Chạy mỗi khi ô lời thay đổi: đọc lại các dòng và thêm/bớt ô dịch cho khớp.
+  /// Listener chạy mỗi khi nội dung `_lrc` thay đổi:
+  /// parse lại các dòng lời hợp lệ, rồi thêm mới hoặc giải phóng bớt `TextEditingController`
+  /// trong `_translations` sao cho số ô dịch luôn khớp đúng số dòng lời.
   void _syncTranslations() {
     final lines = LrcParser.parse(_lrc.text).lines;
     final n = lines.length;
@@ -123,11 +148,13 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
       _translations.add(TextEditingController());
     }
     while (_translations.length > n) {
+      // Bắt buộc gọi `.dispose()` cho controller thừa để tránh rò rỉ bộ nhớ.
       _translations.removeLast().dispose();
     }
     setState(() => _lines = lines);
   }
 
+  /// Giải phóng toàn bộ `TextEditingController` (cả cố định lẫn động) khi thoát màn hình.
   @override
   void dispose() {
     for (final c in [
@@ -145,11 +172,13 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     super.dispose();
   }
 
-  /// Gom nội dung form thành một đối tượng.
+  /// Gom toàn bộ giá trị đang nhập trên form thành một đối tượng [SongDraft]
+  /// để đưa đi kiểm tra hợp lệ (`validateDraft`), nghe thử hoặc lưu.
   SongDraft _draft() => SongDraft(
     title: _title.text,
     artist: _artist.text,
     level: _level,
+    // Giữ thứ tự chuẩn của `topicLabels`, đồng thời giữ lại các chủ đề lạ (nếu bài cũ có).
     topics: topicLabels.keys.where(_topics.contains).toList()
       ..addAll(_topics.where((t) => !topicLabels.containsKey(t))),
     genre: _genre,
@@ -164,7 +193,8 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
 
   // ------------------------------------------------------------ Chọn tệp
 
-  /// Mở trình chọn tệp, trả về đường dẫn hoặc null nếu không chọn.
+  /// Hàm dùng chung mở hộp thoại chọn tệp của thiết bị (`FilePicker`) theo [type].
+  /// Trả về đường dẫn tệp người dùng chọn, hoặc `null` nếu hủy / gặp lỗi.
   Future<String?> _pick(FileType type, {List<String>? extensions}) async {
     try {
       final files = await FilePicker.pickFiles(type: type, allowedExtensions: extensions);
@@ -178,16 +208,20 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     }
   }
 
+  /// Chọn tệp âm thanh từ máy và điền đường dẫn vào ô "Tệp nhạc".
   Future<void> _pickAudio() async {
     final path = await _pick(FileType.audio);
     if (path != null) setState(() => _audio.text = path);
   }
 
+  /// Chọn tệp ảnh từ máy, điền vào ô "Ảnh bìa" và gọi `setState` để khung xem trước cập nhật ảnh ngay.
   Future<void> _pickCover() async {
     final path = await _pick(FileType.image);
     if (path != null) setState(() => _cover.text = path);
   }
 
+  /// Chọn tệp `.lrc` hoặc `.txt`, đọc toàn bộ nội dung văn bản vào ô `_lrc`
+  /// (tự động kéo theo `_syncTranslations` sinh các ô dịch).
   Future<void> _pickLrc() async {
     final path = await _pick(FileType.custom, extensions: const ['lrc', 'txt']);
     if (path == null) return;
@@ -204,31 +238,38 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
 
   // --------------------------------------------------- Nghe thử và lưu
 
-  /// Mở màn căn thời gian với bản tạm, rồi nhận lại lời đã sửa.
+  /// Mở màn [LyricsSyncPreviewScreen] để admin nghe thử và gán mốc thời gian lời.
+  /// Khi màn preview đóng, nếu có thay đổi LRC hoặc đo được độ dài bài hát thì cập nhật ngược vào form.
   Future<void> _openPreview() async {
     final d = _draft();
+    // Cần có ít nhất đường dẫn nhạc hợp lệ và lời LRC hợp lệ mới nghe thử được.
     final problem =
         mediaRefError(d.audio, required: true, label: 'tệp nhạc') ?? lrcError(d.lrcText);
     if (problem != null) {
       showMessage(problem);
       return;
     }
+    // Dựng đối tượng Song tạm từ dữ liệu hiện tại của form.
     final temp = d.toSong(
       _base?.id ?? (slugify(d.title)),
       base: _base,
       durationMs: _base?.durationMs ?? 0,
     );
+    // Đẩy sang màn kiểm tra đồng bộ và chờ nhận kết quả `SyncPreviewResult`.
     final result = await Navigator.of(context).push<SyncPreviewResult>(
       MaterialPageRoute(builder: (_) => LyricsSyncPreviewScreen(song: temp)),
     );
     if (result == null || !mounted) return;
+    // Ghi nhận độ dài bài hát đo được để lưu vào `durationMs` khi bấm Lưu.
     if (result.duration > Duration.zero) _detectedDuration = result.duration;
+    // Nếu admin có căn lại mốc thời gian -> cập nhật ô `_lrc` và thông báo.
     if (result.lrcText != _lrc.text) {
       _lrc.text = result.lrcText;
       showMessage('Đã cập nhật mốc thời gian lời bài hát');
     }
   }
 
+  /// Hộp thoại hỏi lại admin khi form chỉ có cảnh báo (vd: còn vài câu chưa nhập bản dịch).
   Future<bool> _confirm(String message) async =>
       await showDialog<bool>(
         context: context,
@@ -243,10 +284,15 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
       ) ??
       false;
 
+  /// Quy trình 4 bước lưu bài hát:
+  /// 1) Kiểm tra form & logic (`validateDraft`); dừng nếu có lỗi, hỏi xác nhận nếu có cảnh báo.
+  /// 2) Xác định mã bài hát: sửa bài cũ giữ nguyên id, thêm bài mới sinh id không trùng.
+  /// 3) Lưu tệp nhạc và ảnh bìa sang thư mục bền vững / cloud bằng [AdminMediaStore].
+  /// 4) Ghi bài hát xuống `SongRepository` (Hive + hàng đợi đồng bộ cloud) rồi quay về danh sách.
   Future<void> _save() async {
     if (_saving) return;
 
-    // Bước 1: kiểm tra. Có lỗi thì dừng, có cảnh báo thì hỏi lại.
+    // Bước 1: chạy cả validator hiển thị đỏ trên từng ô lẫn kiểm tra tổng thể `validateDraft`.
     final formOk = _formKey.currentState?.validate() ?? false;
     final draft = _draft();
     final check = validateDraft(draft);
@@ -254,6 +300,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
       showMessage(check.errors.isEmpty ? 'Vui lòng kiểm tra lại các trường' : check.errors.first);
       return;
     }
+    // Nếu có cảnh báo (vd: còn câu chưa dịch) và admin chọn "Quay lại" -> dừng lưu.
     if (check.warnings.isNotEmpty &&
         !await _confirm(
           '${check.warnings.join('\n')}.\nNgười học sẽ không thấy nghĩa của các câu này.',
@@ -266,15 +313,15 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
       final repo = ref.read(songRepositoryProvider);
       final base = _base;
 
-      // Bước 2: bài cũ giữ nguyên id, bài mới tạo id không trùng.
+      // Bước 2: bài cũ giữ nguyên id để cập nhật đúng bản ghi; bài mới tạo id duy nhất.
       final id = base?.id ?? newSongId(draft.title, (await repo.allSongs()).map((s) => s.id));
 
-      // Bước 3: chép nhạc và ảnh vào chỗ lưu lâu dài.
+      // Bước 3: sao chép tệp cục bộ ra khỏi vùng cache tạm (và tải lên Storage nếu bật).
       final media = AdminMediaStore(uploader: ref.read(mediaUploaderProvider));
       final audio = await media.persist(draft.audio, id);
       final cover = draft.cover.isEmpty ? '' : await media.persist(draft.cover, id);
 
-      // Bước 4: lưu. SongRepository ghi Hive rồi xếp hàng gửi lên cloud.
+      // Bước 4: dựng đối tượng Song hoàn chỉnh rồi lưu vào kho (ghi Hive -> enqueue sync).
       final song = draft
           .withMedia(audio: audio, cover: cover)
           .toSong(id, base: base, durationMs: _durationMs(draft));
@@ -291,8 +338,9 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     }
   }
 
-  /// Độ dài bài: ưu tiên số đo khi nghe thử, rồi tới số cũ nếu chưa đổi tệp
-  /// nhạc. Không biết thì 0.
+  /// Xác định thời lượng `durationMs` lưu kèm bài hát:
+  /// ưu tiên thời lượng thật vừa đo ở màn nghe thử -> kế tiếp giữ thời lượng cũ nếu
+  /// admin không thay tệp nhạc khác -> ngược lại để 0 (sẽ tự cập nhật khi phát).
   int _durationMs(SongDraft draft) {
     if (_detectedDuration > Duration.zero) return _detectedDuration.inMilliseconds;
     final base = _base;
@@ -302,11 +350,13 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
 
   // ----------------------------------------------------------- Giao diện
 
+  /// Khoảng cách dọc chuẩn giữa các ô nhập liệu trong form.
   static const _gap = SizedBox(height: 12);
 
+  /// Dựng giao diện form: kiểm tra quyền admin -> kiểm tra trạng thái tải -> hiển thị 4 phần form.
   @override
   Widget build(BuildContext context) {
-    // Chưa biết ai đang đăng nhập → chờ. Không phải admin → chặn.
+    // Chặn truy cập nếu chưa nạp xong phiên đăng nhập hoặc không phải quản trị viên.
     if (ref.watch(authStateProvider) is AsyncLoading) {
       return _message('Quản lý bài hát', const LoadingView());
     }
@@ -334,10 +384,10 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              ..._infoSection(),
-              ..._mediaSection(),
-              ..._lyricsSection(),
-              ..._translationSection(),
+              ..._infoSection(), // Phần 1: Thông tin bài hát (tên, ca sĩ, trình độ, chủ đề...)
+              ..._mediaSection(), // Phần 2: Tệp nhạc và ảnh bìa + xem trước ảnh
+              ..._lyricsSection(), // Phần 3: Ô nhập lời LRC + mở tệp .lrc + nút kiểm tra đồng bộ
+              ..._translationSection(), // Phần 4: Các ô bản dịch tiếng Việt khớp từng dòng lời
               const SizedBox(height: 16),
               FilledButton.icon(
                 onPressed: _saving ? null : _save,
@@ -351,10 +401,11 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     );
   }
 
-  /// Màn hình chỉ có tiêu đề và một nội dung (đang tải, bị chặn, lỗi).
+  /// Khung Scaffold rút gọn dùng khi cần hiển thị trạng thái chờ, lỗi hoặc khóa quyền.
   Widget _message(String title, Widget body) =>
       Scaffold(appBar: AppBar(title: Text(title)), body: body);
 
+  /// Hai nút hành động nhanh trên thanh AppBar: mở màn kiểm tra lời đồng bộ và nút Lưu.
   List<Widget> _appBarActions() => [
     IconButton(
       tooltip: 'Kiểm tra lời đồng bộ',
@@ -373,10 +424,11 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     ),
   ];
 
-  /// Tên, ca sĩ, trình độ, chủ đề, thể loại, từ khóa, giấy phép, ẩn/hiện.
+  /// Phần 1 của form: tên bài, ca sĩ, trình độ CEFR, chủ đề, thể loại, từ khóa,
+  /// nguồn/giấy phép bản quyền và công tắc ẩn/hiện bài hát.
   List<Widget> _infoSection() {
     final text = Theme.of(context).textTheme;
-    // Bài cũ có thể mang thể loại ngoài danh sách; thêm vào để không bị mất.
+    // Nếu bài cũ có mã thể loại ngoài danh sách mặc định, bổ sung tạm vào map để Dropdown không lỗi.
     final genres = {...genreLabels, if (!genreLabels.containsKey(_genre)) _genre: _genre};
     return [
       const SectionTitle('Thông tin bài hát'),
@@ -394,6 +446,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
         validator: (v) => requiredText(v, 'ca sĩ / tác giả'),
       ),
       _gap,
+      // Chọn đơn 1 trình độ CEFR bằng nhóm ChoiceChip.
       Text('Trình độ', style: text.labelLarge),
       Wrap(
         spacing: 8,
@@ -407,6 +460,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
         ],
       ),
       _gap,
+      // Chọn nhiều chủ đề bằng nhóm FilterChip.
       Text('Chủ đề', style: text.labelLarge),
       Wrap(
         spacing: 8,
@@ -461,6 +515,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     ];
   }
 
+  /// Phần 2 của form: chọn hoặc dán URL tệp nhạc và ảnh bìa, kèm ô xem trước ảnh bìa bên phải.
   List<Widget> _mediaSection() => [
     const SectionTitle('Tệp nhạc và ảnh bìa'),
     TextFormField(
@@ -485,6 +540,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
           child: TextFormField(
             key: const ValueKey('field_cover'),
             controller: _cover,
+            // Gọi `setState` rỗng để `SongCover` bên cạnh vẽ lại ngay khi admin dán/sửa URL ảnh.
             onChanged: (_) => setState(() {}),
             decoration: InputDecoration(
               labelText: 'Ảnh bìa',
@@ -499,6 +555,7 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
           ),
         ),
         const SizedBox(width: 12),
+        // Widget xem trước ảnh bìa dựng từ một đối tượng Song tạm.
         SongCover(
           song: Song(
             id: 'cover',
@@ -517,6 +574,8 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     ),
   ];
 
+  /// Phần 3 của form: nút nạp tệp `.lrc`, ô nhập văn bản LRC nhiều dòng (font monospace),
+  /// đếm số dòng hợp lệ trực tiếp và nút mở màn "Kiểm tra lời đồng bộ".
   List<Widget> _lyricsSection() => [
     SectionTitle(
       'Lời bài hát (LRC)',
@@ -549,7 +608,8 @@ class _SongEditorScreenState extends ConsumerState<SongEditorScreen> {
     ),
   ];
 
-  /// Một ô dịch cho mỗi dòng lời.
+  /// Phần 4 của form: tự động sinh đúng `_lines.length` ô nhập bản dịch tiếng Việt,
+  /// nhãn mỗi ô hiển thị sẵn số thứ tự và câu lời tiếng Anh tương ứng.
   List<Widget> _translationSection() {
     final text = Theme.of(context).textTheme;
     return [

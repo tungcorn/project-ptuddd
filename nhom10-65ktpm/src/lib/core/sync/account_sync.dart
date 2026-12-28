@@ -2,20 +2,27 @@ import 'dart:async';
 
 import 'sync_service.dart';
 
-// QUY TRÌNH ĐỒNG BỘ CHO TÀI KHOẢN ĐANG ĐĂNG NHẬP
+// ============================================================================
+// ĐIỀU PHỐI QUY TRÌNH ĐỒNG BỘ THEO TÀI KHOẢN (AccountSync)
+// ============================================================================
+// Tại sao cần lớp này bên trên SyncService?
+// Vì đồng bộ một tài khoản không chỉ là gửi lẻ tẻ mà phải chạy đúng 3 bước:
+//   Bước 1: Gửi toàn bộ thay đổi đang chờ của tài khoản lên cloud   [_send()]
+//   Bước 2: Tải dữ liệu mới nhất từ cloud về máy (từ vựng, tiến độ, XP, bài hát)
+//   Bước 3: Cập nhật hồ sơ công khai (XP/bảng xếp hạng)            [_downloadThenPublish()]
 //
-//   1. gửi thay đổi đang chờ            _send()
-//   2. tải dữ liệu mới về               _downloadThenPublish()
-//   3. cập nhật hồ sơ công khai (XP)    _downloadThenPublish()
+// Điểm quan trọng nhất khi vấn đáp:
+//   Bước 3 CHỈ được chạy sau khi Bước 2 tải thành công từ máy chủ (đối chiếu xong).
+//   Nếu không có chốt chặn này, người dùng cài app trên máy mới (XP cục bộ = 0)
+//   có thể đẩy nhầm XP = 0 lên ghi đè mất điểm XP thật đang có trên cloud!
 //
-// Bước 3 chỉ chạy khi bước 2 thành công. Nếu không, máy mới cài (XP = 0) sẽ
-// ghi đè XP cũ trên cloud.
-//
-// Có mạng lại, mở lại app, đưa app xuống nền, đăng nhập, kéo làm mới và nút
-// "Đồng bộ ngay" đều gọi chung syncNow(). Riêng lúc đăng xuất chỉ gửi
-// (SyncService.flush), không tải.
+// Điểm gom chung:
+//   Mọi tình huống kích hoạt đồng bộ (có mạng lại, mở lại app, đưa app xuống nền,
+//   đăng nhập, kéo để làm mới, bấm nút "Đồng bộ ngay") đều gọi chung `syncNow()`.
+//   Riêng lúc đăng xuất chỉ gọi `SyncService.flush()` để gửi nốt hàng đợi, không tải về.
 
-/// Kết quả một lần đồng bộ.
+/// Kết quả trả về sau mỗi lượt đồng bộ của [AccountSync.syncNow], giúp giao diện
+/// (màn Cài đặt) hiển thị trạng thái trung thực thay vì luôn báo "Đã đồng bộ".
 class SyncOutcome {
   const SyncOutcome({
     required this.pushed,
@@ -25,19 +32,22 @@ class SyncOutcome {
     this.signedIn = true,
   });
 
-  final int pushed; // số thay đổi đã gửi xong
-  final int remaining; // số thay đổi còn chờ
-  final bool sendFailed; // gửi bị lỗi hoặc quá giờ
-  final bool pullFailed; // tải bị lỗi hoặc quá giờ
-  final bool signedIn; // false: khách hoặc đã đăng xuất
+  final int pushed; // Số thao tác đã gửi thành công trong lượt này
+  final int remaining; // Số thao tác của tài khoản vẫn còn chờ trong hàng đợi
+  final bool sendFailed; // true nếu bước gửi (hoặc đếm chờ) gặp lỗi / quá giờ
+  final bool pullFailed; // true nếu bước tải về từ máy chủ gặp lỗi / quá giờ
+  final bool signedIn; // false nếu đang là khách hoặc đã đăng xuất
 
-  /// Đã gửi hết và đã tải được dữ liệu mới nhất.
+  /// Chỉ coi là đồng bộ hoàn tất khi: đã đăng nhập, không còn gì chờ gửi,
+  /// và cả bước gửi lẫn bước tải đều không lỗi.
   bool get complete => signedIn && remaining == 0 && !sendFailed && !pullFailed;
 
-  /// Câu thông báo cho người học. Không báo thành công khi còn việc dang dở.
+  /// Sinh câu thông báo tiếng Việt rõ ràng cho người dùng theo đúng thực tế kết quả.
+  /// Nguyên tắc: không bao giờ báo "Đã đồng bộ" khi còn thay đổi chưa gửi hoặc pull lỗi.
   String get message {
     if (!signedIn) return 'Đăng nhập tài khoản để đồng bộ dữ liệu';
     if (remaining > 0 || sendFailed) {
+      // Nếu đã kịp gửi được một phần trước khi rớt mạng, báo rõ số đã gửi + số còn lại.
       final sent = pushed > 0 ? 'Đã gửi $pushed thay đổi; ' : '';
       final left = remaining > 0
           ? 'còn $remaining thay đổi chưa đồng bộ'
@@ -54,6 +64,7 @@ class SyncOutcome {
   }
 }
 
+/// Bộ điều phối đồng bộ cho tài khoản đang đăng nhập.
 class AccountSync {
   AccountSync({
     required this._sync,
@@ -64,57 +75,66 @@ class AccountSync {
     this.pullLimit = const Duration(seconds: 20),
   }) : _publish = publishProfile;
 
-  final SyncService _sync;
+  final SyncService _sync; // Tầng hàng đợi gửi/nhận bên dưới
 
-  /// Hỏi uid đang đăng nhập; null nếu là khách hoặc đã đăng xuất.
+  /// Callback hỏi `uid` tài khoản hiện tại; trả về `null` nếu là khách hoặc đã đăng xuất.
   final String? Function() _account;
 
-  /// Tải từ, tiến độ bài hát, XP của tài khoản và danh sách bài hát.
-  /// Phải báo lỗi nếu không tải được từ máy chủ.
+  /// Callback tải toàn bộ dữ liệu cloud của [uid] (từ vựng, tiến độ bài hát, XP, bài hát).
+  /// Bắt buộc ném lỗi nếu không tải được từ máy chủ thật (vd: `StaleRemoteReadException`).
   final Future<void> Function(String uid) _pull;
 
-  /// Cập nhật hồ sơ công khai, không chờ kết quả.
+  /// Callback công bố hồ sơ công khai (XP/streak lên bảng xếp hạng), chạy không chờ (fire-and-forget).
   final void Function(String uid) _publish;
 
-  /// Giới hạn thời gian, để không chờ mãi khi mất mạng.
+  /// Giới hạn thời gian (mặc định 20 giây) cho mỗi pha gửi và tải để UI không bao giờ bị treo khi mất mạng.
   final Duration sendLimit;
   final Duration pullLimit;
 
-  /// Các tài khoản đã tải dữ liệu thành công trong lần mở app này.
+  /// Tập các `uid` đã tải dữ liệu thành công từ máy chủ (đối chiếu xong) ít nhất 1 lần
+  /// trong phiên chạy app hiện tại.
   final _reconciled = <String>{};
 
-  /// Lượt đang chạy và lượt kế tiếp, cùng cách làm với SyncService.flush.
+  /// Cơ chế chống chạy chồng chéo (single-flight), giống thiết kế ở [SyncService.flush]:
+  /// `_running` là lượt đang chạy, `_next` là duy nhất 1 lượt kế tiếp đang chờ.
   Future<SyncOutcome>? _running;
   Future<SyncOutcome>? _next;
 
+  /// Có đang bật đồng bộ cloud hay không (chuyển tiếp từ [SyncService.isEnabled]).
   bool get isEnabled => _sync.isEnabled;
 
-  /// Đã được phép công bố XP của [uid] chưa? Chế độ local thì luôn được.
+  /// Hỏi xem tài khoản [uid] đã được phép công bố XP lên hồ sơ công khai chưa.
+  /// - Chế độ local (`!isEnabled`): luôn cho phép.
+  /// - Chế độ cloud: chỉ cho phép sau khi đã tải đối chiếu xong với máy chủ (`_reconciled`).
   bool isReconciled(String uid) => !isEnabled || _reconciled.contains(uid);
 
-  /// Số thay đổi đang chờ gửi, hiện ở màn Cài đặt.
+  /// Đếm số thay đổi đang chờ gửi của tài khoản hiện tại (dùng hiển thị badge ở Cài đặt).
   Future<int> pending() async {
     final uid = _account();
     if (!isEnabled || uid == null) return 0;
     return _sync.pendingCount(uid: uid);
   }
 
-  /// Đồng bộ ngay. Nếu đang có một lượt chạy thì xếp một lượt kế tiếp, các lời
-  /// gọi trong lúc chờ dùng chung lượt đó.
+  /// Kích hoạt một lượt đồng bộ đầy đủ (gửi -> tải -> công bố hồ sơ).
+  /// Nếu đang có lượt chạy thì không chạy song song mà gom các lời gọi phát sinh
+  /// vào chung MỘT lượt `_next` chạy ngay sau khi lượt hiện tại kết thúc.
   Future<SyncOutcome> syncNow() {
+    // Đã có lượt kế tiếp xếp hàng sẵn -> trả về luôn Future đó để dùng chung.
     final next = _next;
     if (next != null) return next;
 
+    // Không có lượt nào đang chạy -> bắt đầu ngay.
     final running = _running;
     if (running == null) return _start();
 
+    // Đang có lượt chạy -> nối thêm 1 lượt kế tiếp chạy sau khi `running` hoàn tất.
     return _next = running.then<void>((_) {}, onError: (Object _) {}).then((_) {
       _next = null;
       return _start();
     });
   }
 
-  /// Bắt đầu một lượt và ghi nhớ nó trong [_running] tới khi xong.
+  /// Bắt đầu lượt đồng bộ [_run], lưu vào [_running] và tự giải phóng khi chạy xong.
   Future<SyncOutcome> _start() {
     final run = _run();
     _running = run;
@@ -124,22 +144,26 @@ class AccountSync {
     return run;
   }
 
-  /// Một lượt đồng bộ đầy đủ.
+  /// Thực thi tuần tự 3 bước của một lượt đồng bộ đầy đủ.
   Future<SyncOutcome> _run() async {
     final uid = _account();
 
-    // Khách hoặc đã đăng xuất: không gửi, không tải.
+    // Trường hợp 1: Khách hoặc đã đăng xuất -> không gửi, không tải.
     if (uid == null) {
       return const SyncOutcome(pushed: 0, remaining: 0, signedIn: false);
     }
-    // Chế độ local: dữ liệu trên máy là bản duy nhất, chỉ cập nhật hồ sơ.
+    // Trường hợp 2: Chạy chế độ local (không bật Firebase) -> máy là nguồn duy nhất,
+    // chỉ cần gọi `_publish(uid)` cập nhật hồ sơ cục bộ rồi báo xong.
     if (!isEnabled) {
       _publish(uid);
       return const SyncOutcome(pushed: 0, remaining: 0);
     }
 
+    // Bước 1: Gửi hàng đợi đang chờ của `uid` lên cloud.
     final sent = await _send(uid);
+    // Bước 2 & 3: Tải dữ liệu mới từ cloud về; chỉ khi tải thành công mới công bố hồ sơ.
     final downloaded = await _downloadThenPublish(uid);
+    // Đếm lại số thao tác vẫn còn tồn trong hàng đợi sau khi gửi.
     final waiting = await _countWaiting(uid);
 
     return SyncOutcome(
@@ -150,8 +174,9 @@ class AccountSync {
     );
   }
 
-  /// Bước 1: gửi hàng đợi. Trả về số đã gửi, hoặc null nếu lỗi/quá giờ
-  /// (thao tác chưa gửi vẫn nằm trong hàng đợi).
+  /// Bước 1: Gọi `SyncService.flush` cho riêng [uid] kèm giới hạn thời gian [sendLimit].
+  /// Trả về số thao tác đã gửi xong, hoặc `null` nếu gặp lỗi / quá giờ
+  /// (các thao tác chưa gửi vẫn nằm an toàn trong hàng đợi Hive).
   Future<int?> _send(String uid) async {
     try {
       return await _sync.flush(uid: uid).timeout(sendLimit);
@@ -160,14 +185,16 @@ class AccountSync {
     }
   }
 
-  /// Bước 2 và 3: tải dữ liệu, thành công thì mới công bố hồ sơ.
-  /// Kiểm tra tài khoản cả trước và sau khi tải, vì người dùng có thể vừa đổi
-  /// tài khoản; khi đó lượt kế tiếp sẽ lo cho tài khoản mới.
+  /// Bước 2 & 3: Tải dữ liệu của [uid] từ máy chủ trong giới hạn [pullLimit].
+  /// Kiểm tra `_account() != uid` ở CẢ trước và sau khi tải để đề phòng người dùng
+  /// vừa đăng xuất hoặc đổi sang tài khoản khác giữa chừng -> không ghi nhầm hồ sơ.
   Future<bool> _downloadThenPublish(String uid) async {
     if (_account() != uid) return false;
     try {
       await _pull(uid).timeout(pullLimit);
+      // Xác nhận lại sau khi await xem người dùng vẫn là `uid` đó không.
       if (_account() != uid) return false;
+      // Đánh dấu tài khoản này đã đối chiếu xong với máy chủ -> mở khóa công bố XP.
       _reconciled.add(uid);
       _publish(uid);
       return true;
@@ -176,7 +203,7 @@ class AccountSync {
     }
   }
 
-  /// Đếm số thay đổi còn chờ, null nếu không đếm được.
+  /// Đếm lại số thay đổi còn tồn trong hàng đợi của [uid]; trả về `null` nếu đọc lỗi.
   Future<int?> _countWaiting(String uid) async {
     try {
       return await _sync.pendingCount(uid: uid);
